@@ -64,7 +64,7 @@ function versionedPluginHtml(html,oldVersion,version){
 // Build only from an explicit source allowlist and caller-supplied, independently
 // verified runtime digests. This does not attest vendor provenance, create an
 // installer, sign a release, or publish anything.
-export function buildReleasePayload({source,destination,version,publicKey,nodeBinary,nodeLicense,powershellRoot,runtimeHashes}){
+export function buildReleasePayload({source,destination,version,publicKey,nodeBinary,nodeLicense,powershellRoot,runtimeHashes,launcherBinary}){
   if(!path.isAbsolute(source??'')||!path.isAbsolute(destination??'')||/^(?:e:|\\\\)/i.test(source)||/^(?:e:|\\\\)/i.test(destination))throw Error('程序和输出位置必须是获准的本机绝对路径');
   source=fs.realpathSync.native(source);destination=path.resolve(destination);
   if(/^(?:e:|\\\\)/i.test(source))throw Error('源码位置被重定向到未授权的磁盘或网络位置');
@@ -84,6 +84,8 @@ export function buildReleasePayload({source,destination,version,publicKey,nodeBi
   if(!hashes||Array.isArray(hashes)||typeof hashes!=='object'||JSON.stringify(Object.keys(hashes).sort())!==JSON.stringify(runtimeFiles)||!runtimeFiles.includes('pwsh.exe'))throw Error('PowerShell 文件清单不完整');
   checkedHash(nodeBinary,runtimeHashes?.node);checkedHash(nodeLicense,runtimeHashes?.nodeLicense);
   for(const file of runtimeFiles)checkedHash(path.join(powershellRoot,...file.split('/')),hashes[file]);
+  if(!launcherBinary&&compareReleaseVersions(version,'1.0.8')>=0)throw Error('Windows 发行包缺少派板启动程序');
+  if(launcherBinary){checkedHash(launcherBinary,runtimeHashes?.launcher);requireWindowsX64(launcherBinary);}
   requireWindowsX64(nodeBinary);requireWindowsX64(path.join(powershellRoot,'pwsh.exe'));
   const pluginConfig=JSON.parse(fs.readFileSync(path.join(source,'plugins','leix-panel-probe','mcp.json'),'utf8'));
   if(pluginConfig?.mcpServers?.leix_panel_thread?.command!=='node'||Object.keys(pluginConfig.mcpServers).length!==1)throw Error('插件运行时声明发生变化，不能自动打包');
@@ -110,6 +112,7 @@ export function buildReleasePayload({source,destination,version,publicKey,nodeBi
   fs.writeFileSync(path.join(program,hostFile),pluginHost,{flag:'wx'});
   fs.writeFileSync(path.join(program,htmlFile),pluginHtml,{flag:'wx'});
   fs.writeFileSync(path.join(program,'product-release.json'),JSON.stringify({version,publicKey:pem},null,2)+'\n',{flag:'wx'});
+  if(launcherBinary)copyChecked(launcherBinary,path.join(program,'assets','Paiban.exe'),runtimeHashes.launcher);
   copyChecked(nodeBinary,path.join(destination,'runtime','node','node.exe'),runtimeHashes.node);
   copyChecked(nodeLicense,path.join(destination,'runtime','node','LICENSE'),runtimeHashes.nodeLicense);
   copyChecked(nodeBinary,path.join(program,'plugins','leix-panel-probe','runtime','node.exe'),runtimeHashes.node);

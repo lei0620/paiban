@@ -69,6 +69,7 @@ import {stageRelease,verifyStagedRelease} from './release-staging.mjs';
 import {configureBackupRoot,configuredBackupRoot,validateBackupRoot,requiresExplicitBackup,readMaintenancePolicy,localBackupStamp} from './backup-roots.mjs';
 import {backupExistingState} from './storage.mjs';
 import {inspectPendingUpdate,confirmPendingUpdate} from './update-startup.mjs';
+import {installedWindowsStartup} from './windows-startup.mjs';
 import {backupInstalledData} from './installed-migration.mjs';
 import {beginReleaseTransaction,advanceReleaseTransaction} from './release-journal.mjs';
 import {DiagnosticLog,diagnosticBlockers,diagnosticCode} from './diagnostics.mjs';
@@ -79,6 +80,7 @@ if(options.storageBackend&&!['json','sqlite'].includes(options.storageBackend))t
 if(options.storageBackend==='sqlite'&&(!options.makeBridge||!options.makeStore))throw Error('SQLite服务入口仍只允许注入隔离桌面和远端适配器');
 const programRoot=fs.realpathSync.native(options.root??moduleRoot),root=options.dataRoot?fs.realpathSync.native(options.dataRoot):programRoot;
 const separateData=root!==programRoot;
+const windowsStartup=separateData?installedWindowsStartup(options.installRoot,programRoot):null;
 const launchId=separateData&&options.installRoot&&/^[a-f0-9]{32}$/.test(process.env.PAIBAN_LAUNCH_ID??'')?process.env.PAIBAN_LAUNCH_ID:'';
 if(options.dataRoot&&!separateData)throw Error('独立数据目录不能与程序目录相同');
 if(separateData){
@@ -198,7 +200,7 @@ let releaseConfig=options.releaseUpdate??null,releaseConfigError='';
 if((separateData||programRoot===moduleRoot)&&options.releaseUpdate===undefined)try{releaseConfig=installedReleaseConfig(programRoot);if(separateData&&!releaseConfig)releaseConfigError='发行配置缺失，无法检查更新';}catch{releaseConfigError='发行配置无效，无法检查更新';}
 const releaseScheduler=releaseConfig?new ReleaseScheduler({...releaseConfig,...releaseCheckStore(root)}):null;
 let releaseStatus={supported:!!releaseScheduler,status:releaseConfigError?'error':'idle',...(releaseConfigError?{message:releaseConfigError}:{})};
-const productCapabilities=()=>({dataLocationSupported:typeof options.requestRelocation==='function',dataLocationError:options.relocationError??'',productInstalled:separateData,productVersion:releaseConfig?.version??null,releaseApplySupported:separateData&&!!releaseScheduler&&typeof options.requestUpdate==='function',releaseCheck:releaseStatus});
+const productCapabilities=()=>({dataLocationSupported:typeof options.requestRelocation==='function',dataLocationError:options.relocationError??'',productInstalled:separateData,productVersion:releaseConfig?.version??null,windowsStartup:windowsStartup?.view(),releaseApplySupported:separateData&&!!releaseScheduler&&typeof options.requestUpdate==='function',releaseCheck:releaseStatus});
 let releaseStage=null,releaseStageProof=null,releaseStaging=null;
 async function checkProductRelease(manual=false){
   if(!releaseScheduler)throw Error(releaseConfigError||'当前运行方式不支持产品更新');
@@ -930,15 +932,15 @@ function requestServiceRestart(){
     restarting=false;await mutate(draft=>{draft.maintenance={status:'failed',error:'重启失败：'+error.message};});
   });},100);
 }
-function requestServiceUpdate(id){
-  setTimeout(()=>{Promise.resolve().then(()=>options.requestUpdate({id})).catch(async error=>{
+function requestServiceUpdate(id,windowsStartup){
+  setTimeout(()=>{Promise.resolve().then(()=>options.requestUpdate({id,windowsStartup})).catch(async error=>{
     restarting=false;await mutate(draft=>{draft.maintenance={status:'failed',kind:'product-update',error:'升级启动失败：'+error.message};});
   });},100);
 }
 async function maintenanceTick(){
   if(closing||restarting||restartChecking||!maintenanceWaiting(state)||restartBusy()||state.jobs.some(j=>['sending','submitted','running','uncertain'].includes(j.status)))return;
   const waiting=state.maintenance,product=waiting.kind==='product-update';
-  const {stageId,stageProof}=waiting,request=JSON.stringify(waiting);
+  const {stageId,stageProof,windowsStartup:startupChoice}=waiting,request=JSON.stringify(waiting);
   const sameRequest=value=>JSON.stringify(value.maintenance)===request;
   if(product&&productUpdateBlocked(state))return;
   let consumed=false;restartChecking=true;
@@ -962,7 +964,7 @@ async function maintenanceTick(){
       await backupInstalledData({source:root,backup:backupPath,lease:dataLock});
       const tx=beginReleaseTransaction({root,lease:dataLock,stageId,oldVersion:releaseConfig.version,newVersion:staged.version,sha256:staged.sha256});
       advanceReleaseTransaction({root,lease:dataLock,id:tx.id,phase:'backed-up',data:{backupPath}});
-      requestServiceUpdate(tx.id);return;
+      requestServiceUpdate(tx.id,startupChoice);return;
     }
     restarting=true;await repository.backup(restartBackup);
     consumed=await mutate(draft=>{if(!sameRequest(draft))return false;armMaintenance(draft);return true;});
@@ -1134,14 +1136,22 @@ async function handleRequest(req,res){
         if(!b||Array.isArray(b)||Object.keys(b).length)throw Error('更新下载不接受额外参数');
         return json(res,200,{ok:true,...await stageProductRelease()});
       }
+      if(url.pathname==='/api/service/windows-startup'){
+        if(!windowsStartup||!b||Object.keys(b).join(',')!=='enabled'||typeof b.enabled!=='boolean')throw Error('当前安装不支持此启动项设置');
+        if(restarting||maintenanceWaiting(state))throw Error('正在升级或维护，请稍后修改启动项');
+        const result=await windowsStartup.run(b.enabled);
+        if(result.error)throw Error(result.error);
+        return json(res,200,{ok:true,...result});
+      }
       if(url.pathname==='/api/service/apply-update'){
-        if(!b||Array.isArray(b)||Object.keys(b).length)throw Error('升级请求不接受额外参数');
+        if(!b||Array.isArray(b)||Object.keys(b).some(key=>key!=='windowsStartup')||
+          (Object.hasOwn(b,'windowsStartup')&&(!windowsStartup||typeof b.windowsStartup!=='boolean')))throw Error('升级选项无效');
         if(!releaseScheduler||typeof options.requestUpdate!=='function'||!releaseStage)throw Error('当前启动方式不支持升级，请先检查并下载更新');
         if(maintenanceWaiting(state))throw Error('已有维护操作在等待，请先取消或完成');
         const stage=releaseStage,proof=releaseStageProof;await verifyStagedRelease({...releaseConfig,root,stageId:stage.stageId});
         const saved=await releaseCheckStore(root).read();
         if(!saved?.envelope||!proof||createHash('sha256').update(JSON.stringify(saved.envelope)).digest('hex')!==proof||releaseStage!==stage)throw Error('可用更新已变化，请重新检查和下载');
-        await mutate(draft=>{if(maintenanceWaiting(draft))throw Error('已有维护操作在等待');draft.maintenance={status:'waiting',kind:'product-update',requestId:randomUUID(),stageId:stage.stageId,stageProof:proof,requestedAt:new Date().toISOString()};});
+        await mutate(draft=>{if(maintenanceWaiting(draft))throw Error('已有维护操作在等待');draft.maintenance={status:'waiting',kind:'product-update',requestId:randomUUID(),stageId:stage.stageId,stageProof:proof,...typeof b.windowsStartup==='boolean'?{windowsStartup:b.windowsStartup}:{},requestedAt:new Date().toISOString()};});
         void maintenanceTick();return json(res,200,{ok:true,status:'waiting',message:'等待任务和未决操作安全结束；可取消等待。'});
       }
       if(url.pathname==='/api/service/cancel-update'){
@@ -1719,7 +1729,10 @@ startTimers();
 async function confirmStartup(){
   if(!pendingStartup)throw Error('没有待确认的升级启动');
   const result=await confirmPendingUpdate({installRoot:pendingStartup.installRoot,dataRoot:root,programRoot,lease:dataLock,id:pendingStartup.id,origin,instanceId});
-  pendingStartup=null;startTimers();return result;
+  const startupChoice=pendingStartup.windowsStartup;
+  pendingStartup=null;startTimers();
+  if(windowsStartup&&typeof startupChoice==='boolean')await windowsStartup.run(startupChoice);
+  return result;
 }
 function close(){
   if(closePromise)return closePromise;
@@ -1739,6 +1752,7 @@ function close(){
     await desktopContext.close();await repository.close();await dataLock.release();
   })();return closePromise;
 }
+if(windowsStartup)void windowsStartup.run();
 return {origin,refresh,refreshMetadata,lightTick,tick,autoSync,maintenanceTick,close,confirmPendingUpdate:confirmStartup,storage:()=>repository.inspect()};
 }catch(error){
   if(server.listening)await new Promise(resolve=>server.close(resolve));
@@ -1749,27 +1763,37 @@ return {origin,refresh,refreshMetadata,lightTick,tick,autoSync,maintenanceTick,c
 export async function runPanelProcess(options={}){
   let stopping;
   const finish=()=>{for(const signal of ['SIGINT','SIGTERM'])process.removeListener(signal,stop);process.removeListener('message',message);process.removeListener('disconnect',stop);if(process.connected)process.disconnect();};
-  const shutdown=(restart=false,updateId=null,destination=null)=>stopping??=(async()=>{
+  const shutdown=(restart=false,updateId=null,destination=null,windowsStartup)=>stopping??=(async()=>{
     const app=await starting;
     await app.close();
     if(restart&&process.connected)await new Promise((resolve,reject)=>process.send({type:'panel-restart-ready'},error=>error?reject(error):resolve()));
-    if(updateId&&process.connected)await new Promise((resolve,reject)=>process.send({type:'panel-update-ready',id:updateId},error=>error?reject(error):resolve()));
+    if(updateId&&process.connected)await new Promise((resolve,reject)=>process.send({type:'panel-update-ready',id:updateId,windowsStartup},error=>error?reject(error):resolve()));
     if(destination&&process.connected)await new Promise((resolve,reject)=>process.send({type:'panel-relocation-ready',destination},error=>error?reject(error):resolve()));
     finish();
   })();
   const stop=()=>{void shutdown().catch(error=>{console.error(error.message);process.exitCode=1;finish();});};
   const message=value=>{if(value?.type==='panel-stop')stop();};
   const requestRestart=typeof process.send==='function'?()=>shutdown(true):undefined;
-  const requestUpdate=typeof process.send==='function'&&options.installRoot&&options.dataRoot?({id})=>shutdown(false,id):undefined;
+  const requestUpdate=typeof process.send==='function'&&options.installRoot&&options.dataRoot?({id,windowsStartup})=>shutdown(false,id,null,windowsStartup):undefined;
   const requestRelocation=typeof process.send==='function'&&options.installRoot&&options.dataRoot&&process.env.PAIBAN_DATA_LOCATION_SUPPORTED==='1'?destination=>shutdown(false,null,destination):undefined;
   for(const signal of ['SIGINT','SIGTERM'])process.on(signal,stop);
   process.on('message',message);process.on('disconnect',stop);
   const starting=createPanel({activityScope:'panel',...options,requestRestart,requestUpdate,requestRelocation});
-  try{const app=await starting;if(options.pendingUpdate){try{await app.confirmPendingUpdate();if(process.connected)await new Promise((resolve,reject)=>process.send({type:'panel-update-confirmed'},error=>error?reject(error):resolve()));}catch(error){await app.close();throw error;}}return app;}catch(error){finish();throw error;}
+  try{
+    const app=await starting;
+    if(options.pendingUpdate){
+      try{
+        await app.confirmPendingUpdate();
+        if(process.connected)await new Promise((resolve,reject)=>process.send({type:'panel-update-confirmed'},error=>error?reject(error):resolve()));
+      }catch(error){await app.close();throw error;}
+    }
+    return app;
+  }catch(error){finish();throw error;}
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   const dataRoot=process.env.CODEXKZ_INSTALLED_DATA_ROOT;
   const pendingId=process.env.CODEXKZ_PENDING_UPDATE,installRoot=process.env.CODEXKZ_INSTALL_ROOT;
+  const startupChoice=process.env.PAIBAN_UPDATE_WINDOWS_STARTUP;
   if(pendingId&&!installRoot)throw Error('待确认升级参数不完整');
-  runPanelProcess({...dataRoot?{dataRoot}:{},...installRoot?{installRoot}:{},...pendingId?{pendingUpdate:{id:pendingId,installRoot}}:{},relocationError:process.env.PAIBAN_RELOCATION_ERROR}).then(app=>console.log(`Codex 项目调度台：${app.origin}`)).catch(error=>{console.error(error.message);process.exitCode=1;});
+  runPanelProcess({...dataRoot?{dataRoot}:{},...installRoot?{installRoot}:{},...pendingId?{pendingUpdate:{id:pendingId,installRoot,windowsStartup:startupChoice==='1'?true:startupChoice==='0'?false:undefined}}:{},relocationError:process.env.PAIBAN_RELOCATION_ERROR}).then(app=>console.log(`Codex 项目调度台：${app.origin}`)).catch(error=>{console.error(error.message);process.exitCode=1;});
 }

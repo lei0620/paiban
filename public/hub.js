@@ -110,7 +110,7 @@ export function initHub(context){
     <form id="serviceForm"><h3>服务</h3><button type="button" id="restartPanel">重启面板</button><p id="restartPanelStatus" class="hint" role="status"></p></form></details>
     <section id="storageSettings" aria-labelledby="storageSettingsHeading"><h3 id="storageSettingsHeading">数据与备份</h3><form id="dataLocationForm" hidden><label for="dataLocation">本机数据目录</label><input id="dataLocation" name="dataRoot" required autocomplete="off"><p class="hint">填写尚未创建的新目录。搬迁会先备份并重启，原目录保留。</p><button type="submit">搬迁数据并重启</button><p id="dataLocationStatus" class="hint" role="status" aria-live="polite"></p></form>
     <details id="backupOptions" class="workspace-option" hidden><summary>备份位置</summary><form id="backupConfigForm"><label for="backupRoot">本机备份目录</label><input id="backupRoot" name="backupRoot" required autocomplete="off" placeholder="输入此电脑上的绝对目录"><button type="submit">保存备份位置</button><p id="backupConfigStatus" class="hint" role="status" aria-live="polite"></p></form></details></section>
-    <section id="productUpdate" aria-labelledby="productUpdateHeading"><h3 id="productUpdateHeading">检测升级</h3><p id="updateVersion" class="hint" hidden></p><p id="updateNotes" class="hint" hidden></p><p id="updateStatus" class="hint" role="status" aria-live="polite" hidden></p><div class="product-update-actions"><button type="button" id="checkUpdate" hidden>检测升级</button><button type="button" id="applyUpdate" class="primary" hidden>一键升级</button><button type="button" id="cancelUpdate" hidden>取消升级等待</button><a id="downloadOfficialUpdate" href="https://github.com/lei0620/paiban/releases/latest" target="_blank" rel="noopener noreferrer" hidden>下载官方安装包</a></div><p id="updatePluginHint" class="hint" hidden>升级后请重新接入本聊天白板并确认插件版本。</p><p class="hint">个人非商业使用免费 · 商用需授权</p></section></div></details>
+    <section id="productUpdate" aria-labelledby="productUpdateHeading"><h3 id="productUpdateHeading">检测升级</h3><p id="updateVersion" class="hint" hidden></p><p id="updateNotes" class="hint" hidden></p><p id="updateStatus" class="hint" role="status" aria-live="polite" hidden></p><div id="windowsStartupChoice" hidden><label class="check"><input id="windowsStartupEnabled" type="checkbox" aria-describedby="windowsStartupStatus">登录 Windows 后启动派板</label><p id="windowsStartupStatus" class="hint" role="status" aria-live="polite"></p><button type="button" id="saveWindowsStartup" hidden>保存启动设置</button></div><div class="product-update-actions"><button type="button" id="checkUpdate" hidden>检测升级</button><button type="button" id="applyUpdate" class="primary" hidden>一键升级</button><button type="button" id="cancelUpdate" hidden>取消升级等待</button><a id="downloadOfficialUpdate" href="https://github.com/lei0620/paiban/releases/latest" target="_blank" rel="noopener noreferrer" hidden>下载官方安装包</a></div><p id="updatePluginHint" class="hint" hidden>升级后请重新接入本聊天白板并确认插件版本。</p><p class="hint">个人非商业使用免费 · 商用需授权</p></section></div></details>
     <section id="controlView" hidden><div class="project-heading"><h1>项目</h1><button type="button" class="control-sidebar-action" data-open-board-project="">打开侧面看板</button></div><div id="projectOverview" class="project-overview"></div>
     <details class="settings"><summary>分配待办</summary><form id="allocateForm" class="settings-body"><label for="allocateProject">目标项目</label><select id="allocateProject" name="projectId" required></select>${input('allocateTitle','任务标题','title')}<label for="allocateDescription">任务内容与验收要求</label><textarea id="allocateDescription" name="description" rows="5" maxlength="30000"></textarea><div id="allocateProperties"></div><button class="primary">保存到待执行</button></form></details>
     <details id="projectCreateSettings" class="settings"><summary>新建项目或对话</summary><form id="projectForm" class="settings-body"><label for="parentProject">父项目目录</label><select id="parentProject" name="parentProjectId" required></select>${input('newProjectName','新目录名称','name')}<label class="check"><input id="createEmptyProject" name="empty" type="checkbox">创建空目录（接入已有仓库）</label><label class="check"><input name="confirmed" type="checkbox" required>确认创建目录，保留已有文件</label><button>创建项目目录</button><p id="newProjectResult" class="hint" role="status"></p></form><form id="threadForm" class="settings-body"><label for="threadProject">项目（已添加到 Codex）</label><select id="threadProject" name="projectId" required></select><label class="check"><input name="confirmed" type="checkbox" required>确认新建对话，仅发送就绪提示</label><button>新建执行对话</button><p id="newThreadResult" class="hint" role="status"></p></form></details></section>
@@ -225,6 +225,8 @@ export function initHub(context){
   $('restartPanel').onclick=restartPanel;
   $('checkUpdate').onclick=()=>updateAction('check');
   $('applyUpdate').onclick=()=>updateAction('apply');
+  $('windowsStartupEnabled').onchange=event=>{event.target.dataset.edited='true';renderProductUpdate(current.state?.service);};
+  $('saveWindowsStartup').onclick=()=>updateAction('startup');
   $('cancelUpdate').onclick=()=>updateAction('cancel');
   let lastDataInstance='',relocationInstance='';
   async function loadDataLocation(){
@@ -439,17 +441,34 @@ function renderProductUpdate(service={}){
   $('checkUpdate').disabled=updateBusy||waiting||!!service.restarting;
   $('applyUpdate').hidden=!release.available||waiting||!service.releaseApplySupported;
   $('applyUpdate').disabled=updateBusy||!service.releaseApplySupported||!!service.restarting;
+  const startup=service.windowsStartup,toggle=$('windowsStartupEnabled');
+  $('windowsStartupChoice').hidden=!startup;
+  if(startup){
+    if(!toggle.dataset.edited)toggle.checked=startup.enabled===true;
+    const canEdit=!updateBusy&&!waiting&&!service.restarting&&(startup.enabled!==null||!!startup.error);
+    toggle.disabled=!canEdit;
+    $('windowsStartupStatus').textContent=startup.error||(startup.enabled===null?'正在读取 Windows 启动设置…':release.available&&service.releaseApplySupported?'点击「一键升级」会一并保存此选择。':'启动项可以在 Windows 设置 → 应用 → 启动中管理。');
+    const save=$('saveWindowsStartup');
+    save.hidden=!toggle.dataset.edited||release.available&&service.releaseApplySupported;
+    save.disabled=!canEdit;
+  }
   $('cancelUpdate').hidden=!waiting;
   $('cancelUpdate').disabled=updateBusy||!!service.restarting;
 }
 async function updateAction(action){
   if(updateBusy)return;
   if(action==='apply'&&document.querySelector('#workspaceHub form[data-dirty="true"]')){updateMessage='请先保存未保存的设置，再升级。';renderProductUpdate(current.state?.service);return;}
-  updateBusy=true;updateMessage=action==='check'?'正在检查更新…':action==='apply'?'正在下载并校验更新，请保持面板运行…':'正在取消升级等待…';renderProductUpdate(current.state?.service);
+  const toggle=$('windowsStartupEnabled');
+  const startupChoice=current.state?.service?.windowsStartup&&!toggle.disabled?{windowsStartup:toggle.checked}:{};
+  updateBusy=true;updateMessage=action==='startup'?'正在保存 Windows 启动设置…':action==='check'?'正在检查更新…':action==='apply'?'正在下载并校验更新，请保持面板运行…':'正在取消升级等待…';renderProductUpdate(current.state?.service);
   try{
     if(action==='check'){await api.post('service/check-update',{});updateMessage='';}
+    else if(action==='startup'){
+      await api.post('service/windows-startup',{enabled:toggle.checked});
+      delete toggle.dataset.edited;updateMessage='Windows 启动设置已保存。';
+    }
     else if(action==='cancel'){const result=await api.post('service/cancel-update',{instanceId:current.state.service.instanceId});updateMessage=result.message;}
-    else{await api.post('service/stage-update',{});updateMessage='下载和校验完成，正在申请安全升级…';renderProductUpdate(current.state?.service);await api.post('service/apply-update',{});updateMessage='升级请求已提交；面板重启后请重新连接。';}
+    else{await api.post('service/stage-update',{});updateMessage='下载和校验完成，正在申请安全升级…';renderProductUpdate(current.state?.service);await api.post('service/apply-update',startupChoice);updateMessage='升级请求已提交；面板重启后请重新连接。';}
     try{await api.load();}catch{if(action!=='apply')throw Error('操作已提交，但状态读取失败；请刷新面板核对。');}
   }catch(error){updateMessage=error.message||'操作未完成，请稍后重试。';}
   finally{updateBusy=false;renderProductUpdate(current.state?.service);}

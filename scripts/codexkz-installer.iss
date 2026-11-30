@@ -48,25 +48,22 @@ Source: "{#PayloadDir}\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversio
 [Languages]
 Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
+[Tasks]
+Name: "windowsstartup"; Description: "登录 Windows 后启动派板"; Flags: unchecked
+
 [Icons]
 Name: "{app}\启动本机面板"; Filename: "{app}\runtime\powershell\pwsh.exe"; Parameters: "{code:LauncherArguments}"; WorkingDir: "{app}\program"; IconFilename: "{app}\program\assets\paiban.ico"
 Name: "{app}\恢复未完成升级"; Filename: "{app}\runtime\powershell\pwsh.exe"; Parameters: "{code:RecoveryArguments}"; WorkingDir: "{app}\program"
 #ifndef IsolatedTest
 Name: "{group}\派板"; Filename: "{app}\runtime\powershell\pwsh.exe"; Parameters: "{code:LauncherArguments}"; WorkingDir: "{app}\program"; IconFilename: "{app}\program\assets\paiban.ico"
 Name: "{group}\接入 Codex 白板"; Filename: "{app}\runtime\powershell\pwsh.exe"; Parameters: "{code:ConnectArguments}"; WorkingDir: "{app}\program"
-Name: "{group}\启用随 Codex 启动"; Filename: "{app}\runtime\powershell\pwsh.exe"; Parameters: "{code:AutostartArguments|Enable}"; WorkingDir: "{app}\program"
-Name: "{group}\停用随 Codex 启动"; Filename: "{app}\runtime\powershell\pwsh.exe"; Parameters: "{code:AutostartArguments|Disable}"; WorkingDir: "{app}\program"
 
 [Run]
 Filename: "{app}\runtime\powershell\pwsh.exe"; Parameters: "{code:ConnectArguments}"; WorkingDir: "{app}\program"; Description: "接入 Codex 白板"; Flags: postinstall skipifsilent unchecked nowait runhidden
-Filename: "{app}\runtime\powershell\pwsh.exe"; Parameters: "{code:AutostartArguments|Enable}"; WorkingDir: "{app}\program"; Description: "随 Codex 桌面启动派板"; Flags: postinstall skipifsilent unchecked nowait runhidden
 Filename: "{app}\runtime\powershell\pwsh.exe"; Parameters: "{code:LauncherArguments}"; WorkingDir: "{app}\program"; Description: "打开派板"; Flags: postinstall skipifsilent nowait runhidden
 
 [UninstallRun]
-Filename: "{app}\runtime\powershell\pwsh.exe"; Parameters: "{code:AutostartArguments|Disable}"; RunOnceId: "DisablePaibanAutostart"; Flags: runhidden
-
-[UninstallDelete]
-Type: files; Name: "{app}\paiban-autostart.ps1"
+Filename: "{app}\program\assets\Paiban.exe"; Parameters: "--disable"; RunOnceId: "DisablePaibanWindowsStartup"
 #endif
 
 [Messages]
@@ -102,11 +99,6 @@ end;
 function ConnectArguments(Param: String): String;
 begin
   Result := '-NoProfile -WindowStyle Hidden -File ' + AddQuotes(ExpandConstant('{app}\program\scripts\installed-launch.ps1')) + ' -DataRoot ' + AddQuotes(DataDirectory) + ' -ConnectCodex';
-end;
-
-function AutostartArguments(Mode: String): String;
-begin
-  Result := '-NoProfile -NonInteractive -WindowStyle Hidden -File ' + AddQuotes(ExpandConstant('{app}\program\scripts\installed-autostart.ps1')) + ' -InstallRoot ' + AddQuotes(ExpandConstant('{app}')) + ' -Mode ' + Mode;
 end;
 
 function RecoveryArguments(Param: String): String;
@@ -178,7 +170,7 @@ begin
     ConnectPage.RichEditViewer.Lines.Text :=
       '点击安装完成页的“打开派板”，面板会在浏览器中打开。以后可以从开始菜单再次打开。' + #13#10 + #13#10 +
       '第一次使用时，打开 Codex 桌面中的一个聊天，在派板网页点击“开始设置”。使用聊天链接或 ID 完成连接。' + #13#10 + #13#10 +
-      '如需随 Codex 桌面启动，请在安装完成页勾选“随 Codex 桌面启动派板”。“接入 Codex 白板”用于在聊天中打开白板。两项均可在开始菜单选择。';
+      '安装时可以选择“登录 Windows 后启动派板”。“接入 Codex 白板”用于在聊天中打开白板，完成安装后也可从开始菜单接入。';
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -264,6 +256,10 @@ begin
     Arguments := AddQuotes(ExpandConstant('{app}\program\scripts\installed-plugin.mjs')) + ' create ' + AddQuotes(DataDirectory);
     if not Exec(ExpandConstant('{app}\runtime\node\node.exe'), Arguments, ExpandConstant('{app}\program'), SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
       RaiseException('创建 Codex 插件接入文件失败。请保留已初始化的数据目录。');
+    if WizardIsTaskSelected('windowsstartup') then begin
+      if not Exec(ExpandConstant('{app}\program\assets\Paiban.exe'), '--enable', ExpandConstant('{app}'), SW_SHOWNORMAL, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+        MsgBox('派板已安装，Windows 启动项添加失败。可从开始菜单打开派板，稍后在派板设置中重试。', mbInformation, MB_OK);
+    end;
     Arguments := '-NoProfile -NonInteractive -File ' + AddQuotes(ExpandConstant('{app}\program\scripts\check-codex-desktop.ps1'));
     Detected := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Arguments, '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
     if not Detected or (ExitCode <> 0) then
