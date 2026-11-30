@@ -26,8 +26,10 @@ function inventory(root){
   walk(base);files.sort((a,b)=>a.relative.localeCompare(b.relative));directories.sort();
   return {files,directories};
 }
-function assertQuiescent(root){
+function assertQuiescent(root,{allowUninitialized=false}={}){
   const dir=path.join(root,'data');
+  if(allowUninitialized&&fs.readdirSync(dir).join(',')==='backup-paths.json'&&
+    fs.lstatSync(path.join(dir,'backup-paths.json')).isFile())return;
   if(fs.existsSync(path.join(dir,'state.json.tmp'))||fs.existsSync(path.join(dir,'panel.sqlite'))||fs.existsSync(path.join(dir,'storage-mode.json')))throw Error('数据存在未提交状态或非 JSON 存储，不能自动迁移');
   const state=parseSource(fs.readFileSync(path.join(dir,'state.json')));
   if(!state||!Array.isArray(state.jobs)||!Array.isArray(state.tasks)||!Array.isArray(state.automation?.plans)||!state.automation?.routes||!state.sync)throw Error('数据结构不完整，不能自动迁移');
@@ -70,7 +72,7 @@ export async function migrateInstalledData({source,destination,backup,backupRoot
 // The coordinator can retain its own verified lease through version switching.
 // Without one this operation is an offline backup and releases its lock when
 // done; releasing it is not permission to switch a running application.
-export async function backupInstalledData({source,backup,lease}){
+export async function backupInstalledData({source,backup,lease,allowUninitialized=false}){
   if(!path.isAbsolute(source??'')||!path.isAbsolute(backup??''))throw Error('数据和备份目录必须使用本机绝对路径');
   source=sourceRoot(source);backup=safeLocalPath(backup,{missing:true,directory:true});
   separateRoots(path.join(source,'data'),backup);
@@ -81,7 +83,7 @@ export async function backupInstalledData({source,backup,lease}){
   const ownLease=lease?null:await acquireDataLock(data),lock=lease??ownLease;
   try{
     if(!ownsDataLock(lock,data))throw Error('数据锁已失效');
-    const original=inventory(source);assertQuiescent(source);
+    const original=inventory(source);assertQuiescent(source,{allowUninitialized});
     copySnapshot(source,backup,original);
     if(JSON.stringify(inventory(source))!==JSON.stringify(original))throw Error('源数据在备份期间变化，备份保持未完成');
     writeFreshJson(path.join(backup,'backup-inventory.json'),{version:1,snapshot:original});

@@ -70,6 +70,7 @@ import {configureBackupRoot,configuredBackupRoot,validateBackupRoot,requiresExpl
 import {backupExistingState} from './storage.mjs';
 import {inspectPendingUpdate,confirmPendingUpdate} from './update-startup.mjs';
 import {installedWindowsStartup} from './windows-startup.mjs';
+import {isLocalBuild} from './installed-local-build.mjs';
 import {backupInstalledData} from './installed-migration.mjs';
 import {beginReleaseTransaction,advanceReleaseTransaction} from './release-journal.mjs';
 import {DiagnosticLog,diagnosticBlockers,diagnosticCode} from './diagnostics.mjs';
@@ -80,6 +81,7 @@ if(options.storageBackend&&!['json','sqlite'].includes(options.storageBackend))t
 if(options.storageBackend==='sqlite'&&(!options.makeBridge||!options.makeStore))throw Error('SQLite服务入口仍只允许注入隔离桌面和远端适配器');
 const programRoot=fs.realpathSync.native(options.root??moduleRoot),root=options.dataRoot?fs.realpathSync.native(options.dataRoot):programRoot;
 const separateData=root!==programRoot;
+const localDevelopment=separateData&&isLocalBuild(options.installRoot,programRoot);
 const windowsStartup=separateData?installedWindowsStartup(options.installRoot,programRoot):null;
 const launchId=separateData&&options.installRoot&&/^[a-f0-9]{32}$/.test(process.env.PAIBAN_LAUNCH_ID??'')?process.env.PAIBAN_LAUNCH_ID:'';
 if(options.dataRoot&&!separateData)throw Error('独立数据目录不能与程序目录相同');
@@ -198,9 +200,9 @@ const executionRead=(key,read)=>executionReads.run(key,read);
 let restarting=false,restartChecking=false,closing=false,closePromise,activeRequests=0;const instanceId=randomUUID(),startedAt=new Date().toISOString();
 let releaseConfig=options.releaseUpdate??null,releaseConfigError='';
 if((separateData||programRoot===moduleRoot)&&options.releaseUpdate===undefined)try{releaseConfig=installedReleaseConfig(programRoot);if(separateData&&!releaseConfig)releaseConfigError='发行配置缺失，无法检查更新';}catch{releaseConfigError='发行配置无效，无法检查更新';}
-const releaseScheduler=releaseConfig?new ReleaseScheduler({...releaseConfig,...releaseCheckStore(root)}):null;
+const releaseScheduler=releaseConfig&&!localDevelopment?new ReleaseScheduler({...releaseConfig,...releaseCheckStore(root)}):null;
 let releaseStatus={supported:!!releaseScheduler,status:releaseConfigError?'error':'idle',...(releaseConfigError?{message:releaseConfigError}:{})};
-const productCapabilities=()=>({dataLocationSupported:typeof options.requestRelocation==='function',dataLocationError:options.relocationError??'',productInstalled:separateData,productVersion:releaseConfig?.version??null,windowsStartup:windowsStartup?.view(),releaseApplySupported:separateData&&!!releaseScheduler&&typeof options.requestUpdate==='function',releaseCheck:releaseStatus});
+const productCapabilities=()=>({dataLocationSupported:typeof options.requestRelocation==='function',dataLocationError:options.relocationError??'',productInstalled:separateData,localDevelopment,productVersion:releaseConfig?.version??null,windowsStartup:windowsStartup?.view(),releaseApplySupported:separateData&&!!releaseScheduler&&typeof options.requestUpdate==='function',releaseCheck:releaseStatus});
 let releaseStage=null,releaseStageProof=null,releaseStaging=null;
 async function checkProductRelease(manual=false){
   if(!releaseScheduler)throw Error(releaseConfigError||'当前运行方式不支持产品更新');
@@ -1071,7 +1073,7 @@ async function handleRequest(req,res){
         queries.update(state,catalog.projects);return conditionalJSON(req,res,queries.query(kind,url.searchParams));
       }catch(error){return json(res,error.status??400,{error:error.message});}
     }
-    if(url.pathname==='/api/service/health'&&req.method==='GET')return json(res,200,{instanceId,productVersion:releaseConfig?.version??null,...(launchId?{launchId}:{})});
+    if(url.pathname==='/api/service/health'&&req.method==='GET')return json(res,200,{instanceId,...localDevelopment?{localDevelopment}:{},productVersion:releaseConfig?.version??null,...(launchId?{launchId}:{})});
     if(url.pathname==='/api/state'&&req.method==='GET')return json(res,200,{...publicCatalog(),bindings:state.bindings,jobs:state.jobs,tasks:state.tasks.map(presentTask),taskSections:state.taskSections,taskGroups:Object.values(state.workspace.taskGroups??{}).flat(),planIntakes:planIntakeView(state),versionRecords:state.versionRecords.filter(v=>!v.deletedAt),versionIntakes:versionIntakeView(state),propertyGroups:state.propertyGroups??{},capture:captureSnapshot(state),automation:automationSnapshot(state),legacyJobs:state.jobs.filter(j=>!j.taskId),boards:sidecars.snapshot(),workspace:workspaceView(state,catalog.projects),projectTransfers:projectTransferView(),sync:{config:state.sync.config,conflicts:state.sync.conflicts,lastSync:state.sync.lastSync,error:state.sync.error,running:syncRunning,automatic:autoSync.snapshot(),inbox:state.sync.base.filter(r=>!r.deleted&&!Object.values(state.workspace.mappings).some(m=>m.logicalId===r.logicalId))},workflowChecks:state.workflowChecks??{},caller:state.caller,token,connectionError,lastSync,service:{instanceId,startedAt,restarting,backupConfigSupported:true,...productCapabilities(),nativeMcpSupported:true,nativeBootstrapSupported:true,executionRecoverySupported:true,automaticRecoverySupported:true,scopedActivityRecoverySupported:true,automaticUncertainReleaseSupported:true,safeReadRecoverySupported:true,versionDeleteSupported:true,manualTaskAcceptanceSupported:true,manualPausedExecutionSupported:true,boundedThreadReadSupported:true,diagnosticsSupported:true,desktopCheckSupported:true,desktopContextSupported:true,desktopContextFastCheckSupported:true,desktopContextThreadLookupSupported:true,desktopContextDiagnostics:desktopContext.diagnostics(),connectionDiagnostics:bridge.diagnostics?.()??null,catalogHealthSupported:true,catalogRecoverySupported:true,backgroundChecksSupported:true,catalogHealth:catalogHealth.snapshot(),storage:repository.inspect(),restartSupported:typeof options.requestRestart==='function',maintenanceSupported:true,executionScopesSupported:true,intelligentDispatchSupported:true,asyncStorageSupported:true,projectSyncSupported:true,directProjectSyncSupported:true,nativeProjectSyncSupported:true,projectTransferSupported:true,workflowTasksSupported:true,taskHandoffSupported:true,projectSyncSending:directSync.snapshot(),modelRoutingSupported:true,modelSeriesRoutingSupported:true,cleanDispatchSupported:true,taskContentSupported:true,composerSupported:true,currentThreadSendSupported:true,directThreadMessageSupported:true,nativeComposerSendSupported:true,composerReceiptLookupSupported:true,projectReferencesSupported:true,projectReferenceTagManagementSupported:true,projectReferenceGroupsSupported:true,projectBoardSyncSupported:true,taskGroupsSupported:true,projectBoardSupported:true,currentThreadModesSupported:true,taskRoundsSupported:true,reviewRecoverySupported:true,taskAcceptanceSupported:true,sourceBindingSupported:true,maintenance:maintenanceView(),impact:maintenanceImpact(state,catalog.projects),activeRequests}});
     if(url.pathname.startsWith('/api/')){
       if(req.method!=='POST'||req.headers['x-panel-token']!==token)return json(res,403,{error:'请求验证失败，请刷新面板'});

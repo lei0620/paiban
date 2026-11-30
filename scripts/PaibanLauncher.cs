@@ -66,6 +66,8 @@ internal static class PaibanLauncher
         var root = program.Parent;
         if (root.Parent != null && root.Parent.Name == "versions" &&
             Regex.IsMatch(root.Name, @"\Av\d+\.\d+\.\d+\z")) root = root.Parent.Parent;
+        else if (root.Parent != null && root.Parent.Name == "local-builds" &&
+            Regex.IsMatch(root.Name, @"\Adev-[a-f0-9-]{36}\z")) root = root.Parent.Parent;
         if (root == null || !Regex.IsMatch(root.FullName, @"\A[a-df-z]:\\", RegexOptions.IgnoreCase))
             throw new InvalidOperationException();
         return root.FullName;

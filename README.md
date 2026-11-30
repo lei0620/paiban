@@ -70,6 +70,18 @@
 
 从 [派板公开源码仓库](https://github.com/lei0620/paiban) 克隆项目，按「快速开始」运行。使用 `npm run verify` 检查源码和文档，并运行离线测试。
 
+### 打包并替换本机安装
+
+在 Windows x64 的源码目录运行以下命令。先让当前派板正常退出。命令会用已安装派板自带的 Node.js 和 PowerShell 打包当前源码，备份本机数据，再切换开始菜单「派板」加载的程序。默认查找 `%LOCALAPPDATA%\Paiban`，自定义安装位置写在命令末尾。
+
+```powershell
+npm run dev:replace -- "D:\Apps\Paiban"
+```
+
+打开「设置 → 更新」可看到「本机开发版」。待办、看板、资料、备份位置及私有同步设置继续使用现有安装的数据。回到已安装的正式版本时，先退出派板，再运行 `npm run dev:restore -- "D:\Apps\Paiban"`。
+
+仅需要本机程序包时运行 `npm run dev:pack -- "D:\Apps\Paiban"`。在其后附上本机的 `ISCC.exe` 路径可进一步生成 `Paiban-Dev-Setup` Windows 安装包，用于新目录安装。以上开发命令均无需发布私钥、证书或账号。公开版本的一键升级由正式发行包的签名校验保护。
+
 ### 代码入口
 
 - [server.mjs](server.mjs) 与 [panel-runner.mjs](panel-runner.mjs) 负责本地服务、启动和安全重启。

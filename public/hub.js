@@ -429,15 +429,15 @@ function renderAllocationProperties(){const id=$('allocateProject').value,groups
 function renderProductUpdate(service={}){
   const release=service.releaseCheck??{},maintenance=service.maintenance,waiting=maintenance?.status==='waiting'&&maintenance.kind==='product-update';
   $('updateVersion').hidden=!release.supported&&!service.productVersion;
-  $('updateVersion').textContent='派板 · Paiban · 当前版本 '+(service.productVersion??'未知')+(release.available?' · 最新版 '+release.version:'');
+  $('updateVersion').textContent=(service.localDevelopment?'派板 · 本机开发版 · ':'派板 · Paiban · ')+'当前版本 '+(service.productVersion??'未知')+(release.available?' · 最新版 '+release.version:'');
   $('downloadOfficialUpdate').hidden=service.productInstalled===true;
   $('checkUpdate').hidden=!release.supported;
-  $('updateStatus').hidden=!release.supported&&release.status!=='error';
+  $('updateStatus').hidden=!service.localDevelopment&&!release.supported&&release.status!=='error';
   $('updatePluginHint').hidden=!waiting;
   $('updateNotes').hidden=!release.available;
   $('updateNotes').textContent=release.available?'更新说明：\n'+release.notes:'';
   const checkMessage=release.status==='error'?(release.message||'检测升级失败，可以稍后重试。'):release.status==='idle'?'从派板官方 GitHub Releases 检测。':release.available?(service.releaseApplySupported?'发现新版本，可点击一键升级。':'发现新版本，可下载官方安装包。'):'当前没有可用更新。';
-  $('updateStatus').textContent=waiting?'等待升级：'+(maintenance.reason||'正在等待安全条件')+'。可以取消等待。':maintenance?.kind==='product-update'&&maintenance.error?'升级未完成：'+maintenance.error:updateMessage||checkMessage;
+  $('updateStatus').textContent=waiting?'等待升级：'+(maintenance.reason||'正在等待安全条件')+'。可以取消等待。':maintenance?.kind==='product-update'&&maintenance.error?'升级未完成：'+maintenance.error:updateMessage||(service.localDevelopment?'此安装正在加载本机开发构建。':checkMessage);
   $('checkUpdate').disabled=updateBusy||waiting||!!service.restarting;
   $('applyUpdate').hidden=!release.available||waiting||!service.releaseApplySupported;
   $('applyUpdate').disabled=updateBusy||!service.releaseApplySupported||!!service.restarting;

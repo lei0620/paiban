@@ -13,14 +13,24 @@
 AppId={{6F26C4FC-1847-44E2-B8F1-E49B19D9D40B}
 Uninstallable=no
 #else
+#ifdef LocalDevelopment
+AppId={{C26FF077-2CA8-41D5-B710-F213E6CF38D3}
+#else
 AppId={{37C3F9AB-6301-4C31-83EA-28E530D93995}
+#endif
 Uninstallable=yes
 #endif
+#ifdef LocalDevelopment
+AppName=派板本机开发版 (Paiban)
+DefaultDirName={localappdata}\PaibanDev
+DefaultGroupName=派板本机开发版
+#else
 AppName=派板 (Paiban)
-AppVersion={#ProductVersion}
 DefaultDirName={localappdata}\Paiban
-UsePreviousAppDir=no
 DefaultGroupName=派板
+#endif
+AppVersion={#ProductVersion}
+UsePreviousAppDir=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
@@ -33,7 +43,11 @@ OutputBaseFilename=CodexKZ-{#ProductVersion}-test-only
 Compression=zip
 SolidCompression=no
 #else
+#ifdef LocalDevelopment
+OutputBaseFilename=Paiban-Dev-Setup-v{#ProductVersion}-win-x64
+#else
 OutputBaseFilename=Paiban-Setup-v{#ProductVersion}-win-x64
+#endif
 Compression=lzma2
 SolidCompression=yes
 #endif

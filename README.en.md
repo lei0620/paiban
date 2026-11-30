@@ -70,6 +70,18 @@ You can reach the maintainer on WeChat at `Mr_Lei0620`. See the [license](#licen
 
 Clone the [Paiban source repository](https://github.com/lei0620/paiban) and follow Quick start. Run `npm run verify` to check source and documentation and run the offline tests.
 
+### Package and replace a local installation
+
+On Windows x64, close the running panel and run this from the source checkout. It builds with the Node.js and PowerShell runtimes from your existing Paiban installation, backs up the local data, then switches what the Paiban Start menu shortcut opens. The default is `%LOCALAPPDATA%\Paiban`. Pass the installation directory if you use a custom path.
+
+```powershell
+npm run dev:replace -- "D:\Apps\Paiban"
+```
+
+Settings → Updates marks the active build as a local development build. Tasks, boards, references, backup locations, and private sync settings still use the existing installation data. To return to the installed official release, close Paiban and run `npm run dev:restore -- "D:\Apps\Paiban"`.
+
+Use `npm run dev:pack -- "D:\Apps\Paiban"` to create only a local bundle. Append the path to `ISCC.exe` to build a `Paiban-Dev-Setup` installer for a new installation directory. The development commands require no release private key, certificate, or account. Official one-click updates continue to verify the release signature.
+
 ### Source layout
 
 - [server.mjs](server.mjs) and [panel-runner.mjs](panel-runner.mjs) provide the local service, startup, and safe restart.

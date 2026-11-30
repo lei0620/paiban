@@ -3,13 +3,14 @@ import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {safeLocalPath} from './maintenance-policy.mjs';
+import {isLocalBuild} from './installed-local-build.mjs';
 
 const execute=promisify(execFile);
 
 export function installedWindowsStartup(installRoot,programRoot){
   if(process.platform!=='win32'||!path.isAbsolute(installRoot??''))return null;
   const relative=path.relative(installRoot,programRoot);
-  if(!/^(?:versions[\\/]v\d+\.\d+\.\d+[\\/])?program$/i.test(relative))return null;
+  if(!/^(?:versions[\\/]v\d+\.\d+\.\d+[\\/])?program$/i.test(relative)&&!isLocalBuild(installRoot,programRoot))return null;
   const file=path.join(programRoot,'assets','Paiban.exe');
   if(!fs.existsSync(file))return null;
   let view={enabled:null,error:''},previous=Promise.resolve();
