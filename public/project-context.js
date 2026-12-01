@@ -1,3 +1,12 @@
+const panelActions=new Set(['refresh','workspace/setup','service/check-update','service/stage-update','service/apply-update','service/windows-startup']);
+const boardActions=new Set(['tasks/create','tasks/update','tasks/suggest','tasks/priority','task-groups/change','sections/save','attachments/upload','references/change','properties/change']);
+
+export function actionScope(route){
+  if(panelActions.has(route))return 'panel';
+  if(boardActions.has(route))return 'board';
+  return 'context';
+}
+
 function validContext(context,current,projects){
   return context?.status==='confirmed'&&context.matched===true&&context.pageUrl===current.href&&
     projects.some(p=>p.projectId===context.projectId&&p.hostId==='local')&&

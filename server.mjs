@@ -46,7 +46,8 @@ import {loadModelRegistry,titlePurpose,canonicalTitle,threadModelView,defaultMod
 import {identifyProjects,reconcileRepositories} from './repository-identity.mjs';
 import {executeTask,retryReviewedTask,syncTaskStates,resolveUncertainTask,resolveLegacyJob,cancelQueuedJob} from './board.mjs';
 import {configureSidecars,retrySidecars,restoreSidecarSession,BoardSidecars} from './board-sidecar.mjs';
-import {DesktopContext,contextWriteAllowed} from './desktop-context.mjs';
+import {DesktopContext,contextPage,contextWriteAllowed} from './desktop-context.mjs';
+import {actionScope} from './public/project-context.js';
 import {configureWorkspace,mapProject,workspaceReason,workspaceView} from './workspace.mjs';
 import {changeProjectBoard,projectBoardView} from './project-board.mjs';
 import {portableTasks,mergeTasks,applyRemote,GithubTaskStore,mergeDeletedDependencies} from './task-sync.mjs';
@@ -1080,8 +1081,17 @@ async function handleRequest(req,res){
         const task=state.tasks.find(t=>t.id===b.id);if(!task||b.projectId!==task.projectId)throw Error('接收项目与任务不匹配');
         if(req.headers['x-panel-page']){let page;try{page=new URL(req.headers['x-panel-page']);}catch{}if(page?.origin!==origin||page.searchParams.get('projectId')!==task.projectId)throw Error('接收页面与任务项目不匹配');}
       }
-      if(!nativeSession&&req.headers['x-panel-page']&&url.pathname!=='/api/refresh'&&!(url.pathname==='/api/tasks/execute'&&b.accept===true)){
-        const pageUrl=req.headers['x-panel-page'];let context;
+      const scope=actionScope(url.pathname.slice('/api/'.length));
+      const pageUrl=req.headers['x-panel-page'];
+      if(!nativeSession&&pageUrl&&scope==='board'){
+        let pageProject;
+        try{pageProject=new URL(contextPage(pageUrl,origin)).searchParams.get('projectId');}catch{}
+        const taskEdit=url.pathname==='/api/tasks/update'||url.pathname==='/api/tasks/priority';
+        const owner=taskEdit?state.tasks.find(t=>t.id===b.id)?.projectId:b.projectId;
+        if(!pageProject||owner!==pageProject||(b.projectId!==undefined&&b.projectId!==pageProject)||!catalog.projects.some(p=>p.projectId===pageProject&&p.hostId==='local'))return json(res,409,{error:'该操作的项目与当前白板不符，请重新打开对应项目。',notApplied:true});
+      }
+      if(!nativeSession&&pageUrl&&(scope==='context'||(scope==='board'&&req.headers['x-panel-context-required']==='true'))&&!(url.pathname==='/api/tasks/execute'&&b.accept===true)){
+        let context;
         try{context=await desktopContext.inspectForWrite(pageUrl);}catch(error){if(url.pathname==='/api/tasks/send-current')return json(res,409,{error:error.message,notApplied:true,notSent:true});throw error;}
         const task=state.tasks.find(t=>t.id===b.id),plan=state.automation.plans.find(p=>p.id===b.id);
         if(!contextWriteAllowed(context,pageUrl,{required:['/api/projects/sync-current','/api/projects/sync-composer','/api/tasks/send-current','/api/composer/send','/api/composer/submit','/api/composer/fill'].includes(url.pathname)||req.headers['x-panel-context-required']==='true',projectId:b.projectId??task?.projectId??plan?.projectId,...(['/api/composer/fill','/api/projects/sync-current','/api/projects/sync-composer','/api/tasks/send-current','/api/composer/send','/api/composer/submit'].includes(url.pathname)?{threadId:b.threadId}:{})}))return json(res,409,{error:'当前 Codex 项目或对话已变化，操作未执行；请等待面板匹配。',notApplied:true});
