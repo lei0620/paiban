@@ -509,24 +509,44 @@ function assertWritable(){const fault=repository.inspect().fault;if(fault)throw 
 function recordSyncRepairs(draft,repairs=[]){
   for(const repair of repairs){const task=draft.tasks.find(t=>(t.syncId??t.id)===repair.id);if(task){task.history??=[];task.history.push({...repair,id:randomUUID(),syncId:repair.id,at:new Date().toISOString(),type:'sync-auto-reconciled',note:'两端均已移出待办，仅历史依赖不同，已保留双方依赖并集；未恢复执行。'});}}
 }
-function checkSyncable(){
+function checkSyncable(projectId){
   const rich=state.sync.config?.schemaVersion>=2;
-  const tasks=state.tasks.filter(t=>!state.workspace.mappings[t.projectId]?.localOnly);
+  const candidates=projectId===undefined?state.tasks:state.tasks.filter(t=>t.projectId===projectId);
+  const tasks=candidates.filter(t=>!state.workspace.mappings[t.projectId]?.localOnly);
   if(!rich&&tasks.some(t=>t.status==='todo'&&(t.sectionId||t.dependsOn?.length||t.planSourceKey)))throw Error('版块任务需启用完整卡片同步');
-  for(const t of state.tasks.filter(t=>t.status==='todo'&&!t.archivedAt)){
+  for(const t of candidates.filter(t=>t.status==='todo'&&!t.archivedAt)){
     const m=state.workspace.mappings[t.projectId],p=catalog.projects.find(p=>p.projectId===t.projectId);
-    if(m?.repository&&(!p||m.repository!==p.repository||(m.automatic&&p.repositoryReason)))throw Error('待办的源码仓库身份暂不可确认，请先核对对应项目');
+    const matchesRepository=m?.sourcePath?!workspaceReason(state,p):
+      !m?.repository||(p?.repository===m.repository&&(!m.automatic||!p.repositoryReason));
+    if(!matchesRepository)throw Error('待办的源码仓库身份暂不可确认，请先核对对应项目');
   }
   if(!rich&&tasks.some(t=>t.status==='todo'&&!t.archivedAt&&hasPortableWorkflow(t)))throw new Error('讨论状态与父子关系需要完整卡片同步');
   if(!rich&&tasks.some(t=>t.status==='todo'&&!t.archivedAt&&requiresLocalProperties(t)))throw new Error('带自定义属性或非默认优先级的待办需启用完整卡片同步');
   if(!rich&&tasks.some(t=>t.status==='todo'&&!t.archivedAt&&t.attachments?.length))throw new Error('带附件的待办需启用完整卡片同步');
 }
-async function synchronizeTasks(){
+async function synchronizeTasks(projectId){
   assertWritable();if(dispatching)throw Error('发送提交中，请稍后同步');
   if(maintenanceWaiting(state))throw Error('面板更新正在等待安全重启，同步将在恢复后继续');
-  checkSyncable();
+  checkSyncable(projectId);
   if(syncRunning)throw new Error('待办同步正在进行，请稍后重试');
   if(!state.sync.config)throw new Error('请先设置待办同步位置');
+  const logicalId=projectId===undefined?null:boardSyncTarget(projectId).logicalId;
+  const inScope=record=>!logicalId||record?.logicalId===logicalId;
+  const select=records=>records.filter(inScope);
+  const assertScope=()=>{
+    if(logicalId&&boardSyncTarget(projectId).logicalId!==logicalId)throw Error('同步期间项目绑定已变化，请重新同步');
+  };
+  const combine=(existing,selected)=>logicalId?[...existing.filter(record=>!inScope(record)),...selected].sort((a,b)=>a.id.localeCompare(b.id)):selected;
+  const conflictsWithScope=(existing,selected)=>logicalId?[...existing.filter(conflict=>![conflict.base,conflict.local,conflict.remote].some(inScope)),...selected]:selected;
+  const applySynced=(next,rows,projects,files)=>{
+    const {base,conflicts,overrides}=next.sync;
+    applyRemote(next,rows,projects,files);
+    if(logicalId){
+      next.sync.base=combine(base,rows);
+      next.sync.conflicts=conflictsWithScope(conflicts,[]);
+      next.sync.overrides=Object.fromEntries(next.sync.conflicts.filter(conflict=>Object.hasOwn(overrides,conflict.id)).map(conflict=>[conflict.id,overrides[conflict.id]]));
+    }
+  };
   syncRunning=true;
   try{
     const rich=state.sync.config.schemaVersion>=2,store=makeStore(rich?{...state.sync.config,schemaVersion:4}:state.sync.config),remote=await store.read();
@@ -534,28 +554,30 @@ async function synchronizeTasks(){
     store.schemaVersion=state.sync.config.schemaVersion??1;
     if(rich)remote.records=remote.records.map(richRecord);else if(remote.version>=2)throw Error('请先启用完整卡片同步再读取新版待办');
     if(!remote.sha&&state.sync.base.length)throw new Error('远端待办文件缺失，请先核对同步位置；没有覆盖本机记录');
-    const identityDraft=structuredClone(state),projectIdentities=reconcileRepositories(identityDraft,catalog.projects,remote.projects??[],remote.records);
-    if(JSON.stringify(identityDraft.workspace.mappings)!==JSON.stringify(state.workspace.mappings))await mutate(draft=>reconcileRepositories(draft,catalog.projects,remote.projects??[],remote.records));
-    const syncProjects=catalog.projects.filter(p=>!workspaceReason(state,p));
-    checkSyncable();const mappingAtMerge=JSON.stringify(state.workspace.mappings),local=portableTasks(state),merged=mergeTasks(state.sync.base,local,remote.records,state.sync.overrides);
-    if(merged.conflicts.length){await mutate(draft=>{draft.sync.conflicts=merged.conflicts;});throw new Error('有 '+merged.conflicts.length+' 项待办冲突'+(merged.conflicts[0].reason?'（'+merged.conflicts[0].reason+'）':'')+'，请选择保留内容后再同步');}
+    const projects=projectId===undefined?catalog.projects:catalog.projects.filter(project=>project.projectId===projectId);
+    const identityDraft=structuredClone(state),projectIdentities=reconcileRepositories(identityDraft,projects,remote.projects??[],remote.records);
+    if(JSON.stringify(identityDraft.workspace.mappings)!==JSON.stringify(state.workspace.mappings))await mutate(draft=>reconcileRepositories(draft,projects,remote.projects??[],remote.records));
+    const syncProjects=projects.filter(p=>!workspaceReason(state,p));
+    assertScope();checkSyncable(projectId);const mappingAtMerge=JSON.stringify(state.workspace.mappings),local=select(portableTasks(state)),merged=mergeTasks(select(state.sync.base),local,select(remote.records),state.sync.overrides);
+    if(merged.conflicts.length){await mutate(draft=>{draft.sync.conflicts=conflictsWithScope(draft.sync.conflicts,merged.conflicts);});throw new Error('有 '+merged.conflicts.length+' 项待办冲突'+(merged.conflicts[0].reason?'（'+merged.conflicts[0].reason+'）':'')+'，请选择保留内容后再同步');}
     const files=rich?await hydrateRichAttachments(root,state,merged.records,syncProjects,store,async file=>await mutate(draft=>{draft.attachments[file.id]=file;})):new Map();
-    const draft=structuredClone(state);applyRemote(draft,merged.records,syncProjects,files);
-    const changed=JSON.stringify(merged.records)!==JSON.stringify(remote.records)||(rich&&remote.version!==(state.sync.config.schemaVersion??1))||JSON.stringify(projectIdentities)!==JSON.stringify(remote.projects??[]);
+    const draft=structuredClone(state);applySynced(draft,merged.records,syncProjects,files);
+    const outgoing=combine(remote.records,merged.records);
+    const changed=JSON.stringify(outgoing)!==JSON.stringify(remote.records)||(rich&&remote.version!==(state.sync.config.schemaVersion??1))||JSON.stringify(projectIdentities)!==JSON.stringify(remote.projects??[]);
     if(changed&&rich){const uploaded=new Set(remote.records.flatMap(r=>(r.attachments??[]).map(a=>a.sha256)));for(const file of files.values())if(!uploaded.has(file.sha256)){await store.writeAttachment(file,readAttachment(root,file));uploaded.add(file.sha256);}}
-    assertWritable();if(changed)await store.write(merged.records,remote.sha,projectIdentities);
+    assertWritable();assertScope();if(changed)await store.write(outgoing,remote.sha,projectIdentities);
     if(JSON.stringify(state.sync.projectIdentities??[])!==JSON.stringify(projectIdentities))await mutate(next=>{next.sync.projectIdentities=projectIdentities;});
     // Requests may arrive during network I/O: refuse to apply over newer local edits.
-    checkSyncable();
-    const latest=portableTasks(state);
+    checkSyncable(projectId);
+    const latest=select(portableTasks(state));
     if(JSON.stringify(latest)!==JSON.stringify(local)){
       const rebased=mergeTasks(local,latest,merged.records);
-      if(rebased.conflicts.length){await mutate(draft=>{draft.sync.conflicts=rebased.conflicts;});throw Error('同步期间同一卡片发生并发修改，请核对冲突');}
+      if(rebased.conflicts.length){await mutate(draft=>{draft.sync.conflicts=conflictsWithScope(draft.sync.conflicts,rebased.conflicts);});throw Error('同步期间同一卡片发生并发修改，请核对冲突');}
       const currentFiles=rich?await hydrateRichAttachments(root,state,rebased.records,syncProjects,store,async file=>await mutate(draft=>{draft.attachments[file.id]=file;})):files;
-      if(JSON.stringify(portableTasks(state))!==JSON.stringify(latest))throw Error('同步期间本机仍在编辑，稍后继续合并');
-      await mutate(next=>{if(JSON.stringify(portableTasks(next))!==JSON.stringify(latest)||JSON.stringify(next.workspace.mappings)!==mappingAtMerge)throw Error('等待提交期间本机已变化，稍后重新合并');applyRemote(next,rebased.records,syncProjects,currentFiles);recordSyncRepairs(next,[...(merged.automaticResolutions??[]),...(rebased.automaticResolutions??[])]);next.sync.base=structuredClone(merged.records);});return {count:rebased.records.filter(r=>!r.deleted).length,pending:true};
+      if(JSON.stringify(select(portableTasks(state)))!==JSON.stringify(latest))throw Error('同步期间本机仍在编辑，稍后继续合并');
+      await mutate(next=>{if(JSON.stringify(select(portableTasks(next)))!==JSON.stringify(latest)||JSON.stringify(next.workspace.mappings)!==mappingAtMerge)throw Error('等待提交期间本机已变化，稍后重新合并');applySynced(next,rebased.records,syncProjects,currentFiles);recordSyncRepairs(next,[...(merged.automaticResolutions??[]),...(rebased.automaticResolutions??[])]);next.sync.base=combine(next.sync.base,structuredClone(merged.records));});return {count:rebased.records.filter(r=>!r.deleted).length,pending:true};
     }
-    await mutate(next=>{if(JSON.stringify(portableTasks(next))!==JSON.stringify(local)||JSON.stringify(next.workspace.mappings)!==mappingAtMerge)throw Error('等待提交期间本机已变化，稍后重新合并');applyRemote(next,merged.records,syncProjects,files);
+    await mutate(next=>{if(JSON.stringify(select(portableTasks(next)))!==JSON.stringify(local)||JSON.stringify(next.workspace.mappings)!==mappingAtMerge)throw Error('等待提交期间本机已变化，稍后重新合并');applySynced(next,merged.records,syncProjects,files);
       recordSyncRepairs(next,merged.automaticResolutions);
     });return {count:merged.records.filter(r=>!r.deleted).length,automaticallyResolved:merged.automaticResolutions?.length??0};
   }catch(e){await mutate(draft=>{draft.sync.error=e.message;});throw e;}finally{syncRunning=false;}
@@ -1352,7 +1374,7 @@ async function handleRequest(req,res){
       if(url.pathname==='/api/sync/auto'){if(typeof b.enabled!=='boolean'||(b.enabled&&!state.sync.config))throw Error('请先配置同步位置');await mutate(draft=>{draft.sync.autoEnabled=b.enabled;});return json(res,200,{ok:true});}
       if(url.pathname==='/api/sync/run'){
         if(b.projectId!==undefined)boardSyncTarget(b.projectId);
-        const todos=await synchronizeTasks();
+        const todos=await synchronizeTasks(b.projectId);
         const board=b.projectId===undefined?undefined:await synchronizeBoard(b.projectId);
         return json(res,200,{ok:true,...todos,...(board?{board}:{})});
       }
