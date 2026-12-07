@@ -14,7 +14,7 @@ import {beginSyncTiming} from './sync-timing.mjs';
 import {previewSourceBinding,saveSourceBinding,verifySourceBinding,sourceContext,AutomaticSourceBinding} from './source-binding.mjs';
 import {listProjectReferences,changeProjectReference,changeProjectReferenceTag,changeProjectReferenceGroup} from './project-references.mjs';
 import {ProjectCatalog,inspectPublishedProject,inspectTransferDirectory,queueProjectAdoption} from './project-transfer.mjs';
-import {LocalSessionReader,hydrateSessionTurns,readDesktopThread,isThreadReadBlocked,readSessionPage} from './local-session.mjs';
+import {LocalSessionReader,hydrateSessionTurns,readDesktopThread,isThreadReadBlocked,readSessionPage,readThreadForQueue} from './local-session.mjs';
 import {planCommand,planIntakeView,readPlanReceipt,importPlan,cancelPlan} from './plan-intake.mjs';
 import {suggestTask,saveSection,fillEmptySectionDescriptions} from './task-sections.mjs';
 import {changeTaskGroup,projectTaskGroups} from './task-groups.mjs';
@@ -365,6 +365,11 @@ async function readLocal(id,cursor,limit=10,{receiptOnly=false,continueRead=true
   return response;
 }
 const read=id=>readLocal(id,undefined,3);
+async function readQueuedThread(job){
+  const key=activityKey({id:job.threadId,cwd:job.path}),held=sdkActivities.get(key);
+  const target=await readThreadForQueue(bridge,job,()=>readLocal(job.threadId,undefined,3,{composerBaseline:!trackedCurrentThread(job)}));
+  return {...target,supersededActivity:target.liveQueueActivityVerified?held:undefined};
+}
 const readPage=(id,cursor)=>readLocal(id,cursor);
 async function readExecutionTurn(job){
   if(job.taskId&&job.turnId&&job.status==='running'&&!trackedCurrentThread(job)){
@@ -827,7 +832,7 @@ async function runTick(){
         try{if(!await ensureQueuedModel(snapshot))continue;snapshot=repository.getJob(row.id);j=snapshot?.value;if(j?.status!=='queued')continue;}
         catch(error){await command({operation:'recordJob',expected:[{entity:'jobs',id:j.id,revision:snapshot.revision}],payload:{id:j.id,patch:{message:error.message,error:error.code==='MODEL_REALLOCATION'?'':error.message},allowed:['queued']}});continue;}
         let prepared;
-        try{prepared=await prepareQueuedJob(j,()=>queueView(state),read);}
+        try{prepared=await prepareQueuedJob(j,()=>queueView(state),()=>readQueuedThread(j));}
         catch(error){
           if(error.code==='THREAD_LOG_MISSING'&&j.taskId&&j.deliveryKind!==CURRENT_THREAD_DELIVERY&&!j.operation&&!j.connectionTest){
             const task=state.tasks.find(t=>t.id===j.taskId),project=catalog.projects.find(p=>p.projectId===j.projectId);
@@ -869,14 +874,14 @@ async function runTick(){
           if(!j.connectionTest&&!['workflow-init','github-upgrade','project-adopt'].includes(j.operation)){const reason=workspaceReason(draft,currentProject);if(reason)throw Error(reason);}
           Object.assign(current,j);
         },'prepareDispatch');
-        const intent=repository.getJob(j.id);let receiptPatch;
+        const intent=repository.getJob(j.id);let receiptPatch,supersededActivity;
         await options.beforeDispatch?.();
         // The intent is durable, but no desktop write has happened yet.
         // Recheck after model routing, attachment reads and storage awaits.
         try{
           if(j.operation==='project-adopt')await (options.inspectTransferDirectory??inspectTransferDirectory)(catalog.projects.find(p=>p.projectId===j.projectId),j.adoption);
           await requireActivities({automatic:true,force:true});
-          if(managedQueue){const target=await read(j.threadId),reason=queuedThreadReason(j,target);if(reason)throw catalogUnverified(reason);if(target.turns?.[0]?.id!==j.baseline)throw catalogUnverified('目标对话轮次已变化，重新检查后执行');}
+          if(managedQueue){const target=await readQueuedThread(j),reason=queuedThreadReason(j,target);if(reason)throw catalogUnverified(reason);if(target.turns?.[0]?.id!==j.baseline)throw catalogUnverified('目标对话轮次已变化，重新检查后执行');supersededActivity=target.supersededActivity;}
           const current=repository.getJob(j.id);
           if(current?.revision!==intent.revision)continue;
           const finalProject=catalog.projects.find(project=>project.projectId===j.projectId),finalThread=catalog.threads.find(thread=>thread.id===j.threadId);
@@ -889,7 +894,7 @@ async function runTick(){
           if(repository.getJob(j.id)?.revision===intent.revision)await command({operation:'recordJob',expected:[{entity:'jobs',id:j.id,revision:intent.revision}],payload:{id:j.id,patch:{status:'queued',sentAt:null,correlationToken:null,baseline:null,message:(managedQueue?'已安排，等待执行条件：':'已安排，等待完整活动核验：')+error.message},allowed:['sending']}});
           continue;
         }
-        let modelGuard='';try{if(!trackedCurrentThread(j)&&!(j.connectionTest&&!j.taskId)&&(currentModel().revision!==j.modelTarget?.revision||!executor.compatible(j.threadId,currentModel())))modelGuard='默认模型变化，重新分配';const activity=sdkActivities.get(activityKey({id:j.threadId,cwd:j.path}));if(activity&&(!steeringCurrentThread(j)||(activity.status?.type??activity.status)==='waitingForApproval'))modelGuard='当前对话状态已变化，等待原对话空闲';}catch(error){modelGuard=error.message;}
+        let modelGuard='';try{if(!trackedCurrentThread(j)&&!(j.connectionTest&&!j.taskId)&&(currentModel().revision!==j.modelTarget?.revision||!executor.compatible(j.threadId,currentModel())))modelGuard='默认模型变化，重新分配';const activity=sdkActivities.get(activityKey({id:j.threadId,cwd:j.path}));if(activity&&activity!==supersededActivity&&(!steeringCurrentThread(j)||(activity.status?.type??activity.status)==='waitingForApproval'))modelGuard='当前对话状态已变化，等待原对话空闲';}catch(error){modelGuard=error.message;}
         if(modelGuard){
           await command({operation:'recordJob',expected:[{entity:'jobs',id:j.id,revision:intent.revision}],payload:{id:j.id,patch:{status:'queued',sentAt:null,correlationToken:null,baseline:null,message:modelGuard+'；尚未调用发送'},allowed:['sending']}});continue;
         }

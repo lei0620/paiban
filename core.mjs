@@ -152,7 +152,6 @@ export async function prepareQueuedJob(job,getQueue,read){
   return {ready:true,before};
 }
 export function queuedThreadReason(job,before){
-  if(job.operation==='handoff-summary'&&before.turns?.[0]?.id!==job.handoffSourceTurnId)return '原对话轮次已变化，请取消旧接续后核对';
   const thread=before?.thread,status=typeof thread?.status==='string'?thread.status:thread?.status?.type;
   if(thread?.id!==job.threadId||!thread.cwd||normalize(thread.cwd)!==normalize(job.path)||(thread.kind&&thread.kind!=='codex')||(thread.hostId&&thread.hostId!=='local'))return '无法确认执行对话及项目，请刷新后核对';
   if(steeringCurrentThread(job)){
@@ -166,6 +165,7 @@ export function queuedThreadReason(job,before){
   const unloadedEnded=status==='notLoaded'&&ended;
   const indexedEnded=status==='active'&&thread.activityUnknown===true&&before.source==='local-session-recent'&&before.terminalWindowVerified===true&&ended;
   if(status!=='idle'&&!unloadedEnded&&!indexedEnded)return busy(status)?'等待原对话空闲':'无法确认原对话已空闲，请核对桌面状态';
+  if(job.operation==='handoff-summary'&&before.turns?.[0]?.id!==job.handoffSourceTurnId)return '原对话轮次已变化，请取消旧接续后核对';
   if(job.deliveryKind===CURRENT_THREAD_DELIVERY&&before.turns?.some(turn=>busy(turn.status)))return '等待原对话当前轮次结束';
   if(job.deliveryKind===CURRENT_THREAD_DELIVERY&&before.turns?.[0]&&jobTurnPatch(job,before.turns[0]).awaitingUser)return '原对话正在等待你的回复，完成后再发送本任务';
   return '';

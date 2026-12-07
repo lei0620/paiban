@@ -4,7 +4,8 @@ import os from 'node:os';
 import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
 const maxRecordBytes=32*1024*1024;
-import {normalize} from './core.mjs';
+import {busy,normalize} from './core.mjs';
+import {steeringCurrentThread} from './dispatch-state.mjs';
 
 export const maxThreadReadBytes=64*1024*1024;
 export const maxRecentReadBytes=8*1024*1024;
@@ -44,6 +45,41 @@ export async function readDesktopThread(bridge,args,reader=new LocalSessionReade
 export function hydrateSessionTurns(response,local){
   const byId=new Map(local.turns.map(t=>[t.id,t]));
   return {...response,turns:response.turns.map(t=>{const stored=byId.get(t.id),hydrated=!t.items?.length&&stored?.items?.length?{...stored,...t,createdAt:t.createdAt??stored.createdAt,items:stored.items}:t;return stored?.model&&!t.model?{...hydrated,model:stored.model}:hydrated;})};
+}
+
+async function lookupQueueThread(bridge,id){
+  const args={mode:'history',source:'codex',limit:50};
+  for(let pageNumber=0;pageNumber<3;pageNumber++){
+    const result=await bridge.call('list_threads',args,{attempts:1,timeoutMs:4500});
+    if(!Array.isArray(result.threads))return;
+    const thread=result.threads.find(thread=>thread.id===id);
+    if(thread)return thread;
+    if(!result.nextCursor||args.cursor===result.nextCursor)return;
+    args.cursor=result.nextCursor;
+  }
+}
+
+// Check live activity before reading a transcript. The bounded tail can
+// establish a dispatch baseline, but it cannot decide whether Codex is busy.
+export async function readThreadForQueue(bridge,job,readBaseline){
+  const listed=await lookupQueueThread(bridge,job.threadId).catch(()=>undefined);
+  const sameTarget=thread=>thread?.id===job.threadId&&thread.kind==='codex'&&
+    thread.hostId==='local'&&normalize(thread.cwd)===normalize(job.path);
+  const reportedStatus=listed?.status?.type??listed?.status;
+  const flags=listed?.status?.activeFlags;
+  const status=flags?.includes('waitingForApproval')?'waitingForApproval':
+    flags?.length&&!busy(reportedStatus)?'active':reportedStatus;
+  const live=sameTarget(listed)?{...listed,status}:null;
+  if(live&&busy(status)&&(!steeringCurrentThread(job)||status==='waitingForApproval')){
+    return {thread:live,turns:[]};
+  }
+  const baseline=await readBaseline();
+  if(baseline.source!=='local-session-recent')return baseline;
+  if(!live||!['idle','notLoaded'].includes(status))throw readBlocked('THREAD_READ_UNVERIFIED','暂未从 Codex 确认目标聊天空闲');
+  if(!sameTarget(baseline.thread)||!baseline.terminalWindowVerified&&!baseline.partialTerminalWindow){
+    throw readBlocked('THREAD_READ_UNVERIFIED','Codex 当前没有活动，派发所需的最新轮次边界暂未确认');
+  }
+  return {...baseline,thread:{...baseline.thread,status,activityUnknown:false},liveQueueActivityVerified:true};
 }
 
 // Read-only fallback for desktop builds that return turn metadata without items.
@@ -280,10 +316,13 @@ export class LocalSessionReader{
     const index=cursor?.startsWith('recent:')?turns.findIndex(t=>t.id===cursor.slice(7))+1:0;
     if(cursor&&(!cursor.startsWith('recent:')||!index))throw blocked('近期窗口游标已失效，请重新读取');
     const rows=turns.slice(index,index+Math.max(1,Math.min(300,limit))),hasMore=index+rows.length<turns.length;
-    const terminalWindowVerified=!openTurns.size&&!unknownLifecycle&&!cache.lifecycleAmbiguous&&turns[0].id===lastStartedId&&turns[0].startedInWindow===true&&['completed','interrupted','failed'].includes(turns[0].status);
+    const latest=turns[0];
+    const terminalWindowClosed=!openTurns.size&&!unknownLifecycle&&!cache.lifecycleAmbiguous&&['completed','interrupted','failed'].includes(latest.status);
+    const terminalWindowVerified=terminalWindowClosed&&latest.id===lastStartedId&&latest.startedInWindow===true;
+    const partialTerminalWindow=terminalWindowClosed&&offset>0&&!lastStartedId&&latest.partial===true&&latest.terminalObserved===true;
     const observedTurn=turns.find(t=>t.id===observedActivity?.turnId),observedAt=Date.parse(observedActivity?.observedAt),completedAt=Date.parse(observedTurn?.completedAt);
     const observedActivityEnded=!!observedTurn?.startedInWindow&&observedTurn.terminalObserved===true&&!cache.lifecycleAmbiguous&&Number.isFinite(observedAt)&&Number.isFinite(completedAt)&&observedAt<completedAt&&completedAt<=Date.now();
-    return {thread:{...thread,...(openTurns.size?{status:'active'}:{})},turns:rows,page:{nextCursor:hasMore?'recent:'+rows.at(-1).id:null,hasMore,historyTruncated},source:'local-session-recent',terminalWindowVerified,observedActivityEnded};
+    return {thread:{...thread,...(openTurns.size?{status:'active'}:{})},turns:rows,page:{nextCursor:hasMore?'recent:'+rows.at(-1).id:null,hasMore,historyTruncated},source:'local-session-recent',terminalWindowVerified,partialTerminalWindow,observedActivityEnded};
     }catch(error){if(isThreadReadBlocked(error))throw error;throw blocked('近期日志或索引暂不可安全核对，请稍后重试');}
   }
   readFile(thread,file,key){
