@@ -45,7 +45,7 @@ export function workspaceReason(state,project){
   return '';
 }
 export function workspaceView(state,projects){
-  const {projectReferences,projectReferenceTags,projectReferenceGroups,taskGroups,projectBoard,executionPools,serialExecution,executionStrategies,...w}=state.workspace;
+  const {projectReferences,projectReferenceTags,projectReferenceGroups,taskGroups,projectBoard,executionPools,serialExecution,executionStrategies,parallelReviews,...w}=state.workspace;
   return {...w,executionPools:projectPoolView(state),executionStrategies:Object.fromEntries(projects.map(project=>[project.projectId,executionStrategy(state,project.projectId)])),
     projects:projects.map(p=>({projectId:p.projectId,label:p.label,path:p.path,repository:p.repository??null,repositoryReason:p.repositoryReason??'',mapping:w.mappings[p.projectId]??null,reason:workspaceReason(state,p)}))};
 }

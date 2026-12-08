@@ -54,7 +54,7 @@ export function scheduledTaskState(task,data=state){
   if(!plan)return null;
   const node=plan.nodes.find(n=>n.taskId===task.id),view=planPresentation(plan,data.tasks??[],data.jobs??[]);
   const diagnosticReason=plan.reason||(node.status==='blocked'?node.message:'')||'',reason=visiblePlanReason(diagnosticReason),message=node.message||'已加入执行队列';
-  let label='排队中',waitReason=plan.queueLanes&&node.executionLane==='serial'?'按看板顺序等待执行':'正在选择执行聊天';
+  let label='排队中',waitReason=plan.queueLanes&&node.executionLane==='serial'?'':'正在选择执行聊天';
   if(node.recovery?.requiresInput){label='需处理';waitReason=visiblePlanReason(node.message);}
   else if(plan.status==='paused'&&plan.automaticRecovery?.kind==='result-verification'){label='自动核对中';waitReason=reason||'正在核对原执行结果，核实后自动继续';}
   else if(plan.status==='paused'){label='已暂停';waitReason=reason||'安排已暂停，尚未发送';}

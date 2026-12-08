@@ -9,6 +9,7 @@ const maxCandidates=16,maxCards=32,maxBody=7000,maxText=6000,maxPayload=65000;
 const imageTypes=new Map([['image/png','.png'],['image/jpeg','.jpg'],['image/webp','.webp'],['image/gif','.gif']]);
 const textExtension=/^\.(?:txt|md|markdown|csv|tsv|json|jsonl|xml|html?|svg|ya?ml|toml|ini|log|css|mjs|cjs|js|jsx|ts|tsx|py|sql)$/i;
 const statuses=new Set(['parallel','unclear','conflict']);
+const fingerprint=value=>createHash('sha256').update(JSON.stringify(value)).digest('base64url');
 
 function snapshot(state,projectId){
   const entries=executionEntries(state,projectId);
@@ -41,7 +42,16 @@ function snapshot(state,projectId){
   }
   for(const task of tasks.values())if(task.initialDispatch&&!taskJobs.has(task.id))neverWait.add(describe(task.id));
   const serial=active.filter(({node})=>node.executionLane==='serial').sort((a,b)=>a.node.queueOrder-b.node.queueOrder);
-  const prior=new Set(neverWait),comparisons=[],needed=new Set();
+  const prior=new Set(neverWait),comparisons=[],needed=new Set(),results=[];
+  const saved=state.workspace?.parallelReviews?.[projectId]??{};
+  const evidence=new Map(),reviewed=new Map();
+  const cardFingerprint=key=>{
+    if(!evidence.has(key)){
+      const {uncertain,...content}=cards.get(key);
+      evidence.set(key,fingerprint(content));
+    }
+    return evidence.get(key);
+  };
   let limited=false;
   for(const {node,plan} of serial){
     const task=tasks.get(node.taskId),job=jobs.get(node.jobId)??taskJobs.get(node.taskId)?.at(-1);
@@ -50,14 +60,25 @@ function snapshot(state,projectId){
     const movable=plan.status==='active'&&node!==head&&task&&!task.archivedAt&&!task.initialDispatch&&!node.recovery?.requiresInput
       &&(taskJobs.get(node.taskId)??[]).every(row=>row.status==='queued'&&!row.sentAt&&!row.turnId&&!row.receipt);
     if(movable&&peers.length){
+      const revision=cardFingerprint(own);
+      const previous=Object.hasOwn(saved,task.id)?saved[task.id]:null;
+      if(previous?.revision===revision){
+        const decision=previous.decision==='parallel'&&peers.some(key=>cards.get(key).uncertain||!previous.peers.includes(cardFingerprint(key)))?'unclear':previous.decision;
+        results.push([task.id,{decision}]);
+        prior.add(own);
+        continue;
+      }
       const next=new Set([...needed,own,...peers]);
-      if(comparisons.length>=maxCandidates||next.size>maxCards){limited=true;break;}
-      comparisons.push({taskId:task.id,own,peers});
-      for(const key of next)needed.add(key);
+      if(comparisons.length>=maxCandidates||next.size>maxCards)limited=true;
+      else{
+        comparisons.push({taskId:task.id,own,peers});
+        reviewed.set(task.id,{revision,peers:peers.map(cardFingerprint)});
+        for(const key of next)needed.add(key);
+      }
     }
     prior.add(own);
   }
-  return comparisons.length?{cards:Object.fromEntries([...needed].map(key=>[key,cards.get(key)])),comparisons,limited}:limited?{limited}:null;
+  return {cards:Object.fromEntries([...needed].map(key=>[key,cards.get(key)])),comparisons,limited,reviewed,results:Object.fromEntries(results)};
 }
 
 function decodeText(bytes){
@@ -108,11 +129,11 @@ async function reviewInput(root,current){
 
 function evidenceIssue({own,peers},cards){
   const card=cards[own],others=peers.map(key=>cards[key]);
-  if(others.some(peer=>peer.uncertain))return {decision:'unclear',reason:'有其他任务的执行状态待确认，暂时无法判断是否适合并行。'};
+  if(others.some(peer=>peer.uncertain))return 'unclear';
   if(others.some(peer=>card.resource&&card.resource.trim().toLowerCase()===peer.resource.trim().toLowerCase()||card.writePaths.length&&peer.writePaths.length&&scopeConflict(card.writePaths,peer.writePaths)))
-    return {decision:'conflict',reason:'与队列中其他任务的已声明写入范围或共享资源重叠。'};
+    return 'conflict';
   if([card,...others].some(row=>row.bodyTruncated||row.attachments.some(file=>!['text','image'].includes(file.status))))
-    return {decision:'unclear',reason:'部分正文或附件未能完整读取，暂时无法排除冲突。'};
+    return 'unclear';
   return null;
 }
 
@@ -123,44 +144,48 @@ function resultFor(data,output){
     if(!expected.has(row?.taskId)||!statuses.has(row.decision)||typeof row.reason!=='string'||!row.reason.trim())continue;
     if(results.has(row.taskId))duplicates.add(row.taskId);
     const issue=evidenceIssue(expected.get(row.taskId),data.cards);
-    results.set(row.taskId,issue&&row.decision==='parallel'?issue:{decision:row.decision,reason:row.reason.trim().slice(0,140)});
+    results.set(row.taskId,row.decision==='parallel'&&issue?issue:row.decision);
   }
   for(const id of duplicates)results.delete(id);
   if(!results.size)throw Error('Missing review output');
-  return {results:Object.fromEntries(results),status:results.size===expected.size?'ready':'partial'};
+  return results;
 }
 
 export class ParallelReview{
-  #projects=new Map(); #running; #closed=false;
-  constructor(root,review=reviewWithCodex){this.root=root;this.review=review;}
+  #failures=new Map(); #running; #closed=false;
+  constructor(root,review=reviewWithCodex,mutate){Object.assign(this,{root,review,mutate});}
   apply(state,projectId,page){
     if(this.#closed)return page;
     const current=snapshot(state,projectId);
-    if(!current){this.#projects.delete(projectId);return page;}
-    if(!current.comparisons)return {...page,parallelReview:{status:'partial'}};
-    const signature=createHash('sha256').update(JSON.stringify(current)).digest('base64url');
-    const cached=this.#projects.get(projectId);
-    if(cached?.signature===signature&&(cached.status!=='unavailable'||Date.now()<cached.retryAt)){
-      return {...page,parallelReview:{status:cached.status==='ready'&&current.limited?'partial':cached.status,results:cached.results}};
-    }
+    if(!current)return page;
+    const {cards,comparisons,results,limited}=current;
+    const withStatus=status=>({...page,parallelReview:{status,results}});
+    if(!comparisons.length)return limited?withStatus('partial'):Object.keys(results).length?withStatus('ready'):page;
+    const signature=fingerprint({cards,comparisons});
+    const failure=this.#failures.get(projectId);
+    if(failure?.signature===signature&&Date.now()<failure.retryAt)return withStatus('unavailable');
     if(!this.#running)this.#start(projectId,signature,current);
-    return {...page,parallelReview:{status:'checking'}};
+    return withStatus('checking');
   }
   #start(projectId,signature,current){
-    const controller=new AbortController(),entry={signature,status:'checking'};
+    const controller=new AbortController();
     this.#running=controller;
-    this.#projects.delete(projectId);
-    if(this.#projects.size>=24)this.#projects.delete(this.#projects.keys().next().value);
-    this.#projects.set(projectId,entry);
     const timer=setTimeout(()=>controller.abort(),60000);timer.unref();
     void new Promise(resolve=>setImmediate(resolve)).then(async()=>{
       if(controller.signal.aborted)throw Error('Review canceled');
       const {data,images}=await reviewInput(this.root,current);
       const output=await this.review({data,images,signal:controller.signal});
       if(controller.signal.aborted)throw Error('Review canceled');
-      Object.assign(entry,resultFor(data,output));
-    }).catch(()=>{entry.status='unavailable';entry.retryAt=Date.now()+90000;})
+      const results=resultFor(data,output);
+      await this.mutate(state=>{
+        const existing=state.workspace.parallelReviews??{};
+        const saved=Object.hasOwn(existing,projectId)?existing[projectId]:{};
+        const entries=Object.fromEntries([...results].map(([id,decision])=>[id,{...current.reviewed.get(id),decision}]));
+        state.workspace.parallelReviews={...existing,[projectId]:{...saved,...entries}};
+      });
+      this.#failures.delete(projectId);
+    }).catch(()=>{if(!this.#closed)this.#failures.set(projectId,{signature,retryAt:Date.now()+90000});})
       .finally(()=>{clearTimeout(timer);this.#running=undefined;});
   }
-  close(){this.#closed=true;this.#running?.abort();this.#projects.clear();}
+  close(){this.#closed=true;this.#running?.abort();this.#failures.clear();}
 }

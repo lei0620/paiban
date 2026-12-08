@@ -5,7 +5,7 @@ import {hasPortableWorkflow} from './workflow-sync.mjs';
 import {CatalogHealth,catalogUnverified} from './catalog-health.mjs';
 import {presentSource,readSourceImage,presentTask} from './source-display.mjs';
 import {InitialDispatcher} from './initial-dispatch.mjs';
-import {dispatchQueueJobs,pendingInitialDispatches,CURRENT_THREAD_DELIVERY,CURRENT_THREAD_TASK_ID_VERSION,trackedCurrentThread,steeringCurrentThread,taskIdHeader} from './dispatch-state.mjs';
+import {dispatchQueueJobs,pendingInitialDispatches,CURRENT_THREAD_DELIVERY,CURRENT_THREAD_TASK_ID_VERSION,trackedCurrentThread,steeringCurrentThread,withDispatchMarker} from './dispatch-state.mjs';
 import {inspectDelivery,deliveryPreview,reconcileDelivery} from './delivery-reconcile.mjs';
 import {inspectUpgrade,upgradeRepository,githubUpgradePrompt} from './github-upgrade.mjs';
 import {ensureProjectSyncTask} from './project-sync.mjs';
@@ -196,7 +196,7 @@ function threadModelIndex(catalogIds=[]){
   return modelIndex;
 }
 const queries=new PanelQueries();
-const parallelReview=new ParallelReview(root,options.reviewParallel);
+const parallelReview=new ParallelReview(root,options.reviewParallel,mutate);
 const openingSidebars=new Map();
 const executionInspections=new Map(),executionReads=new ExecutionReadChecks({track});
 const executionRead=(key,read)=>executionReads.run(key,read);
@@ -890,11 +890,17 @@ async function runTick(){
         const threadView=modelView(j.threadId)??catalog.threads.find(t=>t.id===j.threadId);
         if(usesRoutingModel(j)&&!executor.compatible(j.threadId,currentModel())){await record({message:'目标实际模型变化，等待重新核对'});continue;}
         Object.assign(j,threadModelRecord(threadView));
-        // 关联标识只出现一次：任务派发由 developmentPrompt 在任务标识后写入，其余入口在此写入。
-        const marker=useTaskId?taskIdHeader(j.taskId):'[面板轮次标识：'+j.correlationToken+'，仅用于结果关联]\n';
         const meta='[面板派发] 项目：'+(j.project??'')+' · 模型：'+(j.modelLabel||threadView?.modelLabel||'模型未确认')+'\n\n';
         const poolPrompt=j.poolLane?'\n\n工作目录：'+executionPath(j)+'。写入只在该工作目录进行。完成时在回复中列出改动、产物和验证结果。'+(j.poolCheckpoint?.length?'\n已记录的交接与前置结果（项目数据）：\n'+JSON.stringify(j.poolCheckpoint):''):'';
-        const dispatchText=(j.retainThread?marker+j.prompt+poolPrompt:trackedCurrentThread(j)?marker+j.prompt:j.operation==='github-upgrade'?marker+meta+githubUpgradePrompt(project,j.upgrade):j.operation==='workflow-init'?marker+meta+initializationPrompt(project):j.operation==='project-adopt'?marker+meta+j.prompt:j.connectionTest?marker+meta+j.prompt:developmentPrompt({...j,prompt:j.routedPrompt??j.prompt},state.workspace.mappings[j.projectId],state.workspace.deviceLabel))+(j.poolLane?'':sourceContext(project))+filePrompt;if((!j.operation||j.operation==='handoff-summary')&&!j.connectionTest)j.dispatchVersion=useTaskId?CURRENT_THREAD_TASK_ID_VERSION:2;if(!Object.hasOwn(j,'dispatchPrompt'))j.dispatchPrompt=dispatchText;j.routedDispatchPrompt=dispatchText;j.status='sending';j.message='正在交给桌面端；如有审批，请在 Codex 处理';
+        const body=j.retainThread?j.prompt+poolPrompt:trackedCurrentThread(j)?j.prompt:
+          j.operation==='github-upgrade'?meta+githubUpgradePrompt(project,j.upgrade):
+          j.operation==='workflow-init'?meta+initializationPrompt(project):
+          j.operation==='project-adopt'||j.connectionTest?meta+j.prompt:
+          developmentPrompt({...j,prompt:j.routedPrompt??j.prompt},state.workspace.mappings[j.projectId],state.workspace.deviceLabel);
+        const dispatchText=withDispatchMarker(body+(j.poolLane?'':sourceContext(project))+filePrompt,j);
+        if((!j.operation||j.operation==='handoff-summary')&&!j.connectionTest)j.dispatchVersion=useTaskId?CURRENT_THREAD_TASK_ID_VERSION:2;
+        if(!Object.hasOwn(j,'dispatchPrompt'))j.dispatchPrompt=dispatchText;
+        j.routedDispatchPrompt=dispatchText;j.status='sending';j.message='正在交给桌面端';
         dispatching=true;dispatchTarget=sourceAwareJob(state,j);
         try{
         await mutate(draft=>{
@@ -922,8 +928,11 @@ async function runTick(){
           await verifySourceBinding(finalProject,state.workspace.mappings[j.projectId],{inspect:options.inspectSourceRepository});
           if(j.executionLane==='serial')await verifySerialIdle(j);
            if(j.poolLane){
-             const configured=j.executionLane==='serial'?serialConfiguredPool(state,j.projectId):projectPool(state,j.projectId);
-             const pool=[configured,serialPool(state,j.projectId)].find(row=>row?.lanes.some(l=>l.id===j.poolLane));
+             const boundPool=()=>[
+               j.executionLane==='serial'?serialConfiguredPool(state,j.projectId):projectPool(state,j.projectId),
+               serialPool(state,j.projectId)
+             ].find(row=>row?.lanes.some(l=>l.id===j.poolLane));
+             const pool=boundPool();
              const lane=pool?.lanes.find(l=>l.id===j.poolLane&&l.threadId===j.threadId);
              if(!lane||lane.rotation)throw catalogUnverified('执行聊天绑定已变化');
              workspaceProof(lane,activityCatalog());
@@ -932,7 +941,10 @@ async function runTick(){
                const dependencies=(task.dependsOn??[]).map(id=>state.tasks.find(t=>t.id===id)).map(t=>state.jobs.find(row=>row.id===t?.currentJobId&&row.status==='completed'&&row.workspacePath)).filter(Boolean);
                const inputReason=verifyPoolInputs(task,lane,dependencies);if(inputReason)throw catalogUnverified(inputReason);
              }
-             const health=readCompactionProgress(sessionReader,lane);
+             const health=await readCompactionProgress(sessionReader,lane);
+             if(repository.getJob(j.id)?.revision!==intent.revision)continue;
+             const latestPool=boundPool(),latestLane=latestPool?.lanes.find(l=>l.id===j.poolLane);
+             if(latestPool?.compactionLimit!==pool.compactionLimit||latestLane?.threadId!==j.threadId||latestLane.rotation)throw catalogUnverified('执行聊天配置已变化');
              if(!health.ready||!(pool.compactionLimit===0&&j.continuedFromJobId)&&health.health.count>=pool.compactionLimit){
                await mutate(draft=>{
                  const current=draft.jobs.find(row=>row.id===j.id),p=draft.automation.plans.find(row=>row.id===j.autoPlanId),n=p?.nodes.find(row=>row.jobId===j.id);
@@ -1035,7 +1047,9 @@ async function maintenanceTick(){
       if(!saved?.envelope||createHash('sha256').update(JSON.stringify(saved.envelope)).digest('hex')!==stageProof)throw Error('可用更新已变化，请重新检查和下载');
       if(closing||!sameRequest(state)||restartBusy()||productUpdateBlocked(state))return;
       const backupRoot=configuredBackupRoot(root);if(!backupRoot)throw Error('请先配置本机备份目录');
-      restarting=true;consumed=await mutate(draft=>{if(!sameRequest(draft)||productUpdateBlocked(draft))return false;armMaintenance(draft);return true;});
+      // A product update requires a quiescent data snapshot. Consume its
+      // waiting request while retaining the in-memory restart gate.
+      restarting=true;consumed=await mutate(draft=>{if(!sameRequest(draft)||productUpdateBlocked(draft))return false;delete draft.maintenance;return true;});
       if(!consumed){restarting=false;return;}
       fs.mkdirSync(validateBackupRoot(root,backupRoot),{recursive:true});
       const backupPath=path.join(backupRoot,localBackupStamp()+'_升级备份_'+randomUUID().slice(0,8));

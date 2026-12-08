@@ -4,12 +4,18 @@ export const CURRENT_THREAD_TASK_ID_VERSION=3;
 export const trackedCurrentThread=job=>job?.deliveryKind===CURRENT_THREAD_DELIVERY&&['queue','steer'].includes(job.currentThreadMode);
 export const steeringCurrentThread=job=>trackedCurrentThread(job)&&job.currentThreadMode==='steer';
 export const taskIdCurrentThread=job=>trackedCurrentThread(job)&&job.currentThreadMode==='queue'&&job.dispatchVersion===CURRENT_THREAD_TASK_ID_VERSION;
-export const taskIdHeader=id=>'[任务 ID：'+id+']\n';
+const taskIdMarker=id=>'[任务 ID：'+id+']';
+export function withDispatchMarker(text,{taskId,correlationToken}){
+  const marker=correlationToken?'[面板轮次标识：'+correlationToken+'，仅用于结果关联]':taskIdMarker(taskId);
+  return text+'\n\n'+marker;
+}
 export function steeringInputIndex(turn,job){
   const prompt=job.routedDispatchPrompt??job.dispatchPrompt;
   if(typeof prompt!=='string')return -1;
   if(taskIdCurrentThread(job)){
-    if(!job.taskId||!sameDispatchText(prompt.slice(0,prompt.indexOf('\n')+1),taskIdHeader(job.taskId)))return -1;
+    if(!job.taskId)return -1;
+    const marker=taskIdMarker(job.taskId),text=prompt.replaceAll('\r\n','\n');
+    if(!text.endsWith('\n\n'+marker)&&!text.startsWith(marker+'\n'))return -1;
   }else if(!job.correlationToken||!prompt.includes(job.correlationToken))return -1;
   const indices=[];
   for(const [index,item] of (turn.items??[]).entries()){

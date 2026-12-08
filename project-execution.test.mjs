@@ -8,7 +8,8 @@ import {syncTaskStates} from './board.mjs';
 import {jobTurnPatch,dependencySatisfied,matchingTurn,queuedJobLocalReason} from './core.mjs';
 import {InitialDispatcher} from './initial-dispatch.mjs';
 import {instructionHash} from './execution.mjs';
-import {configureExecutionPool,enrolledSession,ProjectExecution,poolCandidates} from './project-execution.mjs';
+import {CURRENT_THREAD_TASK_ID_VERSION,withDispatchMarker} from './dispatch-state.mjs';
+import {configureExecutionPool,enrolledSession,ProjectExecution,poolCandidates,readCompactionProgress} from './project-execution.mjs';
 import {PanelQueries} from './panel-queries.mjs';
 import {ParallelReview} from './parallel-advice.mjs';
 import {saveAttachment} from './attachments.mjs';
@@ -81,6 +82,31 @@ test('compaction count survives persisted state and rotates one time at an idle 
   assert.match(poolCandidates(f.state,{...task,execution:{mode:'fixed',threadId:'one'}},plan,f.state.workspace.executionPools.main,f.catalog).reason,/压缩上限/);
 });
 
+test('a large chat resolves in one scheduling pass and later scans only its appended records',async t=>{
+  const f=fixture(t),chat=f.addChat(f.main,'large-log'),pool=f.configure([[f.main,chat]]);
+  const log=f.reader.identity(chat.id).file,task=f.card('next-card'),plan={maxConcurrent:0};
+  const payload='x'.repeat(18*1024*1024);
+  fs.appendFileSync(log,JSON.stringify({timestamp:'2026-12-08T00:00:00.000Z',ordinal:24,type:'compacted',payload})+'\n');
+  fs.appendFileSync(log,'{"type":"event_msg","payload":{"type":"context_compacted"}}\n');
+  const lane=pool.lanes[0],partial={...lane.health,offset:lane.health.offset+8*1024*1024,recordType:'compacted'};
+  const resumed=await readCompactionProgress(f.reader,{...lane,health:partial});
+  assert.equal(resumed.ready,true);
+  assert.equal(resumed.health.count,1);
+  assert.equal(resumed.health.recordType,undefined);
+  const result=await f.execution.resolve(task,plan);
+  assert.equal(result.thread?.id,chat.id,result.reason);
+  const cursor=pool.lanes[0].health;
+  assert.equal(cursor.count,1);
+  assert.equal(cursor.offset,fs.statSync(log).size);
+  assert.equal((await readCompactionProgress(f.reader,pool.lanes[0])).health,cursor);
+
+  fs.appendFileSync(log,'{"type":"compacted","payload":{}}');
+  assert.equal((await readCompactionProgress(f.reader,pool.lanes[0])).ready,false);
+  fs.appendFileSync(log,'\n');
+  assert.match((await f.execution.resolve(task,plan)).reason,/压缩上限/);
+  assert.equal(pool.lanes[0].health.count,2);
+});
+
 test('same resource serializes otherwise isolated directories and normal completion needs no review',async t=>{
   const f=fixture(t),one=f.addChat(f.main,'one'),two=f.addChat(f.secondary,'two');
   const pool=f.configure([[f.main,one],[f.secondary,two]]);
@@ -115,11 +141,23 @@ test('plain save with an old execution receipt edits the original card',async()=
 });
 
 test('the first retained turn matches its unique sent text without an older turn',()=>{
-  const job={retainThread:true,baseline:null,dispatchVersion:2,correlationToken:'panel-fixture-token',dispatchPrompt:'panel-fixture-token\nFirst card'};
+  const job={retainThread:true,baseline:null,dispatchVersion:2,correlationToken:'panel-run-fixture-token'};
+  job.dispatchPrompt=withDispatchMarker('First card\n\n附件（参考）：\nfixture.png',job);
+  assert.equal(job.dispatchPrompt,'First card\n\n附件（参考）：\nfixture.png\n\n[面板轮次标识：panel-run-fixture-token，仅用于结果关联]');
   const turn={id:'first',items:[{type:'userMessage',content:[{type:'text',text:job.dispatchPrompt}]}]};
   assert.equal(matchingTurn([turn],job)?.id,'first');
   assert.equal(matchingTurn([turn],{...job,correlationToken:'other'}),undefined);
   assert.equal(matchingTurn([turn,{...turn,id:'second'}],job),undefined);
+});
+
+test('current-thread task receipts match both legacy headers and trailing IDs',()=>{
+  const job={deliveryKind:'current-thread',currentThreadMode:'queue',dispatchVersion:CURRENT_THREAD_TASK_ID_VERSION,baseline:'older',taskId:'fixture-id'};
+  for(const dispatchPrompt of ['[任务 ID：fixture-id]\n任务正文',withDispatchMarker('任务正文',job)]){
+    const turn={id:'fresh',items:[{type:'userMessage',text:dispatchPrompt}]};
+    const turns=[turn,{...turn,id:'older'}];
+    assert.equal(matchingTurn(turns,{...job,dispatchPrompt})?.id,'fresh');
+    assert.equal(matchingTurn(turns,{...job,dispatchPrompt,taskId:'unrelated'}),undefined);
+  }
 });
 
 test('project-wide batch previews and accepts more than twenty cards without claiming existing work',t=>{
@@ -276,7 +314,7 @@ test('parallel strategy applies across batches and counts pending worktrees befo
   assert.deepEqual(f.state.jobs.map(j=>j.threadId),created);
 });
 
-test('queue review compares current cards and attachments in one request and discards obsolete advice',async t=>{
+test('queue review persists each card decision and sends only new or edited cards for review',async t=>{
   const f=fixture(t);
   f.addChat(f.main,'existing-chat');
   const head=f.card('调整首页导航',[],{writePaths:['src/home']});
@@ -297,7 +335,8 @@ test('queue review compares current cards and attachments in one request and dis
   await f.executor.advance();f.state.jobs[0].status='running';
 
   const calls=[],pending=[];
-  const review=new ParallelReview(f.root,input=>new Promise(resolve=>{calls.push(input);pending.push(resolve);}));
+  const createReview=()=>new ParallelReview(f.root,input=>new Promise(resolve=>{calls.push(input);pending.push(resolve);}),async reduce=>reduce(f.state));
+  let review=createReview();
   t.after(()=>review.close());
   const read=()=>review.apply(f.state,'main',{items:[imageCard]}).parallelReview;
   const wait=async predicate=>{for(let i=0;i<100;i++){if(predicate())return;await new Promise(resolve=>setTimeout(resolve,5));}assert.fail('Expected review state');};
@@ -322,7 +361,7 @@ test('queue review compares current cards and attachments in one request and dis
   resolve(0);
   await wait(()=>read().status==='ready');
   assert.equal(calls.length,1);
-  assert.deepEqual(read().results[imageCard.id],{decision:'parallel',reason:'导出编码控件和首页导航相互独立。'});
+  assert.deepEqual(read().results[imageCard.id],{decision:'parallel'});
   assert.equal(read().results[vague.id].decision,'unclear');
   assert.equal(read().results[overlap.id].decision,'conflict');
   assert.equal(read().results[unsupported.id].decision,'unclear');
@@ -330,14 +369,29 @@ test('queue review compares current cards and attachments in one request and dis
   assert.equal(f.state.jobs.length,1);
   assert.ok(plan.nodes.every(node=>node.executionLane==='serial'));
 
-  imageCard.description='改另一个功能';
-  assert.equal(read().results,undefined);
-  await wait(()=>calls.length===2);
+  review.close();
+  f.state.workspace=JSON.parse(JSON.stringify(f.state.workspace));
+  review=createReview();
+  assert.equal(read().results[imageCard.id].decision,'parallel');
   f.state.jobs[0].status='uncertain';
-  resolve(1);
-  await wait(()=>read().status==='checking'&&calls.length===3);
-  assert.equal(read().results,undefined);
+  assert.equal(read().results[imageCard.id].decision,'unclear');
+  f.state.jobs[0].status='running';
+  const later=f.card('新增尾部卡片');
+  startPlan(f.state,{projectId:'main',requestId:'suggestions-later',ids:[later.id],queueLanes:true,projectExecution:true});
+  assert.equal(read().results[imageCard.id].decision,'parallel');
+  await wait(()=>calls.length===2);
+  assert.deepEqual(calls[1].data.comparisons.map(row=>row.taskId),[later.id]);
+  pending[1]({assessments:[{taskId:later.id,decision:'unclear',reason:'待补充要求。'}]});
+  await wait(()=>read().status==='ready');
+
+  imageCard.description='改另一个功能';
+  assert.equal(read().results[imageCard.id],undefined);
+  assert.equal(read().results[overlap.id].decision,'conflict');
+  await wait(()=>calls.length===3);
+  assert.deepEqual(calls[2].data.comparisons.map(row=>row.taskId),[imageCard.id]);
+  f.state.jobs[0].status='uncertain';
   resolve(2);
   await wait(()=>read().status==='ready');
   assert.equal(read().results[imageCard.id].decision,'unclear');
+  assert.equal(calls.length,3);
 });

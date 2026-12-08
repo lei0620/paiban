@@ -10,7 +10,7 @@ import {executionStrategy} from './execution-lanes.mjs';
 const idPattern=/^[a-zA-Z0-9_-]{1,100}$/;
 const active=new Set(['queued','sending','submitted','running','uncertain']);
 const maxRead=8*1024*1024;
-const recordTypePrefix=/^\s*\{\s*(?:"timestamp"\s*:\s*"[^"]*"\s*,\s*)?"type"\s*:\s*"([\w-]+)"\s*[,}]/;
+const recordTypePrefix=/^\s*\{\s*(?:(?:"timestamp"\s*:\s*"[^"]*"|"ordinal"\s*:\s*\d+)\s*,\s*){0,2}"type"\s*:\s*"([\w-]+)"\s*[,}]/;
 const recordTypeOf=(bytes,start)=>recordTypePrefix.exec(bytes.toString('utf8',start,Math.min(start+512,bytes.length)))?.[1];
 const fail=(message,recoveryAction='settings')=>Object.assign(Error(message),{needsInput:true,recoveryAction});
 export const projectPool=(state,id)=>state.workspace?.executionPools?.[id];
@@ -81,37 +81,45 @@ export function enrolledSession(reader,threadId,cwd,{fresh=false}={}){
 
 // A persisted compacted checkpoint is counted once, even when the same
 // compaction also emits a legacy event. Never ingest transcripts into state.
-export function readCompactionProgress(reader,lane){
+export async function readCompactionProgress(reader,lane){
   const cursor=lane.health;
   const current=enrolledSession(reader,lane.threadId,lane.path);
   if(!current||!cursor||current.file!==cursor.file||current.fileId!==cursor.fileId||current.offset<cursor.offset)return {ready:false,reason:'压缩状态待核对'};
   if(current.offset===cursor.offset)return {ready:true,health:cursor};
-  let fd;
+  let file;
   try{
-    fd=fs.openSync(current.file,'r');
-    const stat=fs.fstatSync(fd);
+    file=await fs.promises.open(current.file,'r');
+    const stat=await file.stat();
     if(`${stat.dev}:${stat.ino}`!==current.fileId||stat.size<current.offset)return {ready:false,reason:'压缩状态待核对'};
     const buffer=Buffer.alloc(Math.min(maxRead,current.offset-cursor.offset));
-    const bytes=buffer.subarray(0,fs.readSync(fd,buffer,0,buffer.length,cursor.offset));
-    let count=cursor.count,start=0,recordType=cursor.recordType;
-    for(let end=bytes.indexOf(10);end>=0;end=bytes.indexOf(10,start)){
-      if(end>start||recordType){
-        const type=recordType??recordTypeOf(bytes.subarray(0,end),start)??JSON.parse(bytes.toString('utf8',start,end)).type;
-        if(type==='compacted')count++;
+    let offset=cursor.offset,count=cursor.count,recordType=cursor.recordType;
+    // Drain the snapshot in this scheduling pass while yielding between disk reads.
+    while(offset<current.offset){
+      const {bytesRead}=await file.read(buffer,0,Math.min(buffer.length,current.offset-offset),offset);
+      const bytes=buffer.subarray(0,bytesRead);
+      let start=0;
+      for(let end=bytes.indexOf(10);end>=0;end=bytes.indexOf(10,start)){
+        if(end>start||recordType){
+          const type=recordType??recordTypeOf(bytes.subarray(0,end),start)??JSON.parse(bytes.toString('utf8',start,end)).type;
+          if(type==='compacted')count++;
+        }
+        start=end+1;recordType=undefined;
       }
-      start=end+1;recordType=undefined;
+      // Continue large image or tool records without buffering their payloads.
+      if(start<bytes.length){
+        recordType??=recordTypeOf(bytes,start);
+        if(recordType)start=bytes.length;
+      }
+      if(!start)return {ready:false,reason:'压缩状态待核对'};
+      offset+=start;
     }
-    // Keep scanning across large image or tool records without buffering their payloads.
-    if(start<bytes.length){
-      recordType??=recordTypeOf(bytes,start);
-      if(recordType)start=bytes.length;
-    }
-    if(!start)return {ready:false,reason:'压缩状态待核对'};
-    const offset=cursor.offset+start,health={...cursor,offset,count};
-    if(recordType)health.recordType=recordType;else delete health.recordType;
-    return {ready:offset===current.offset&&!recordType,health,reason:'正在读取最新压缩记录'};
+    const latest=fs.statSync(current.file);
+    if(`${latest.dev}:${latest.ino}`!==current.fileId||latest.size<offset||recordType)return {ready:false,reason:'压缩状态待核对'};
+    const health={...cursor,offset,count};
+    delete health.recordType;
+    return {ready:latest.size===offset,health,reason:'聊天日志正在更新，等待核对压缩状态'};
   }catch{return {ready:false,reason:'压缩状态待核对'};}
-  finally{if(fd!==undefined)fs.closeSync(fd);}
+  finally{await file?.close();}
 }
 
 export function checkpointFor(state,task,lane){
@@ -235,7 +243,7 @@ export class ProjectExecution {
     const status=liveThreadStatus(target);
     if(busy(status))return {reason:'等待目标聊天当前轮次结束'};
     if(!['idle','notLoaded'].includes(status)||target.activityUnknown===true)return {reason:'等待 Codex 确认目标聊天空闲'};
-    const progress=readCompactionProgress(this.reader,lane);
+    const progress=await readCompactionProgress(this.reader,lane);
     if(progress.health&&progress.health!==lane.health)await this.mutate(draft=>{
       const live=getPool(draft,task.projectId)?.lanes.find(l=>l.id===lane.id);
       if(live?.threadId===lane.threadId&&live.health?.offset===lane.health?.offset)live.health=progress.health;

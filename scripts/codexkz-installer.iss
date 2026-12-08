@@ -163,14 +163,14 @@ var SourceArg: String;
 begin
   SourceArg := ExpandConstant('{param:SourceRoot|}');
   ModePage := CreateInputOptionPage(wpSelectDir, '选择安装方式',
-    '请选择全新安装或迁移旧数据', '迁移前请正常停止旧面板；原源码与数据不会覆盖。', True, False);
+    '请选择全新安装或迁移旧数据', '迁移前请正常停止旧面板。安装器会保留原有数据，并将备份和迁移副本写入新目录。', True, False);
   ModePage.Add('全新安装');
-  ModePage.Add('迁移旧源码项目数据');
+  ModePage.Add('迁移旧派板数据');
   ModePage.Values[0] := SourceArg = '';
   ModePage.Values[1] := SourceArg <> '';
-  SourcePage := CreateInputDirPage(ModePage.ID, '旧源码项目目录',
-    '请选择原项目目录', '仅在旧面板停止并且没有未决操作时迁移。', False, '');
-  SourcePage.Add('旧源码项目目录：');
+  SourcePage := CreateInputDirPage(ModePage.ID, '旧数据位置',
+    '请选择包含 data 子目录的位置', '旧安装版默认选择原安装目录下的 userdata。自定义过数据目录时，请填写实际的数据位置。', False, '');
+  SourcePage.Add('旧数据位置：');
   ConnectPage := CreateOutputMsgMemoPage(SourcePage.ID, '打开派板',
     '安装后可以从开始菜单打开派板', '首次打开时，在网页中按步骤连接 Codex。', '');
   DataOverride := ExpandConstant('{param:DataRoot|}');
@@ -210,13 +210,13 @@ begin
   else if (not DefaultData and PathsOverlap(AppPath, DataPath)) or PathsOverlap(DataPath, BackupPath) or (not DefaultBackup and PathsOverlap(AppPath, BackupPath)) then
     Result := '数据和备份目录不能覆盖程序或互相包含。'
   else if CheckSource and ModePage.Values[1] and not SafeAbsoluteDirectory(SourcePath) then
-    Result := '旧源码目录必须是获准的本机绝对路径。'
+    Result := '旧数据位置必须是获准的本机绝对路径。'
   else if CheckSource and ModePage.Values[1] and not NoRedirectedPath(SourcePath) then
-    Result := '旧源码目录包含重定向，未迁移。'
+    Result := '旧数据位置包含重定向，未迁移。'
   else if CheckSource and ModePage.Values[1] and (not DirExists(SourcePath) or not DirExists(AddBackslash(SourcePath) + 'data')) then
-    Result := '旧源码目录或其 data 目录不存在。'
+    Result := '旧数据位置或其 data 子目录不存在。'
   else if CheckSource and ModePage.Values[1] and (PathsOverlap(SourcePath, AppPath) or PathsOverlap(SourcePath, DataPath) or PathsOverlap(SourcePath, BackupPath)) then
-    Result := '旧源码、程序、数据和备份目录必须彼此独立。'
+    Result := '旧数据位置、新程序、新数据和备份目录必须彼此独立。'
   else if DirExists(AppPath) or FileExists(AppPath) then
     Result := '程序目录已存在，为保护已有文件，本安装器不会覆盖。'
   else if DirExists(DataPath) or FileExists(DataPath) then

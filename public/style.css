@@ -993,7 +993,15 @@ body.workspace-settings-open main > footer { display:none !important; }
 #reviewRecoveryHint{margin:0 0 6px;font-size:12px}
 
 #connection[data-ok=true][data-catalog=blocked],#connection[data-ok=true][data-catalog=checking],#connection[data-ok=true][data-catalog=recovering]{color:#826117}
-.card-progress{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}.card-progress .card-section-label{margin-bottom:0;min-width:0}.card-status-label{flex:none;font-size:11px;font-weight:600;color:var(--ink);padding:2px 6px;border-radius:6px;background:#f4f3ee}
+.card-progress{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;--card-label-height:20px}
+.card-progress-labels{display:flex;align-items:center;gap:4px;min-width:0}
+.card-progress .card-section-label{margin:0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card-status-label{flex:none;font-weight:600;color:var(--ink);padding-inline:6px;border-radius:6px;background:#f4f3ee}
+.task-card .card-progress .card-badges{max-width:65%}
+.task-card .card-progress :is(.card-section-label,.card-status-label,.card-priority,.property-badge,.card-property-more){
+  box-sizing:border-box;height:var(--card-label-height);min-height:var(--card-label-height);font-size:11px;line-height:16px;padding-block:2px
+}
+.task-card .card-progress .card-priority{padding-block:1px}
 
 
 /* R182: content spacing islands. Workspace bars and unrelated dialogs keep
@@ -1232,14 +1240,14 @@ dialog .property-options:empty{display:none}
 .execution-lane>header .execution-lane-icon{width:13px;text-align:center;font-size:15px;line-height:1;color:var(--ink)}
 .execution-lane[data-execution-drop="parallel"] .execution-lane-icon{color:#246c5c}
 .execution-lane>header span,.execution-lane-empty{color:var(--muted);font-size:12px}
-.execution-lane>header .execution-review-status{font-size:11px}
 .execution-lane-empty{margin:0;padding:8px 4px 10px;line-height:1.5}
 .execution-lane .task-card:last-child{margin-bottom:0}
 .execution-lane :is([data-execution-draggable],[data-execution-move]){cursor:grab}
 .execution-lane[data-execution-drag-over],.execution-lane [data-execution-drag-over]{outline:2px solid #9b7600;outline-offset:1px}
-.card-parallel-advice{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 7px;margin:6px 0 0;color:var(--ink);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
-.card-parallel-advice:not([data-review-decision="parallel"]){color:var(--muted)}
-.card-parallel-advice strong{padding:2px 6px;border:1px solid currentColor;border-radius:8px;font-weight:650}
+.task-card .card-actions [data-execution-move="parallel"]{display:inline-flex;align-items:center;gap:4px}
+.execution-ai{font-size:9px;font-weight:700;line-height:1;padding:2px 3px;border:1px solid currentColor;border-radius:4px}
+.task-card .card-actions [data-ai-recommended]{background:#e7f3ec;color:#24604e;border-color:#bedbc9}
+.task-card .card-actions [data-ai-recommended]:hover{background:#d4ebde;border-color:#a7ccb7}
 .execution-strategy-bar{display:flex;align-items:center;gap:5px;margin:0 0 12px;padding:8px 9px;border:1px solid #fff;background:#fff;border-radius:16px;min-width:0}
 .execution-strategy-bar>div{flex:1;min-width:0}
 .execution-strategy-bar strong,.execution-strategy-bar small{display:block;line-height:1.45}

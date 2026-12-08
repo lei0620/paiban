@@ -5,7 +5,6 @@ const laneIcons={
   serial:'<span class="execution-lane-icon" aria-hidden="true">☷</span>',
   parallel:'<svg class="execution-lane-icon" width="13" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M13 2 4 14h7l-1 8 10-12h-7l1-8Z"/></svg>'
 };
-const reviewLabels={checking:'AI 预审中',unavailable:'AI 预审暂不可用',partial:'部分任务未完成预审'};
 const numberFields={compactionLimit:{min:0,max:10,unit:'次'},parallelLimit:{min:1,max:12,unit:'个'}};
 
 export function renderExecutionLanes(state,tasks,render,projectId,editable){
@@ -19,10 +18,9 @@ export function renderExecutionLanes(state,tasks,render,projectId,editable){
   </div>`:'';
   return summary+groups.map(([lane,title,empty])=>{
     const cards=rows.filter(row=>row.lane===lane);
-    const review=lane==='serial'&&cards.length&&reviewLabels[state.query?.pages?.running?.parallelReview?.status];
     const count=lane==='parallel'?`<span title="已占用的并行数 / 上限">${state.executionActivity?.parallelActive??cards.filter(card=>!card.movable).length}/${strategy?.parallelLimit??3}</span>`:`<span>${cards.length} 项</span>`;
     return `<section class="execution-lane" data-execution-drop="${lane}" aria-labelledby="execution-lane-${lane}">
-      <header><div class="execution-lane-title">${laneIcons[lane]}<h3 id="execution-lane-${lane}">${title}</h3>${count}</div>${review?`<span class="execution-review-status">${review}</span>`:''}</header>
+      <header><div class="execution-lane-title">${laneIcons[lane]}<h3 id="execution-lane-${lane}">${title}</h3>${count}</div></header>
       ${cards.length?cards.map(({task})=>render(task)).join(''):`<p class="execution-lane-empty">${empty}</p>`}</section>`;
   }).join('');
 }
