@@ -64,6 +64,10 @@ export class NativePanelSessions{
     if(!threadWrites.has(route))refuse('此操作请从全局总控入口进行',403);
     if(route==='refresh'||route==='service/check-update'||route==='service/stage-update'||route==='service/apply-update'||route==='service/cancel-update'||route==='service/backup-config'||route==='service/data-location')return;
     if(!body||body.projectId!==session.projectId)refuse('项目与当前对话不一致');
+    if(route==='projects/sync-composer'){
+      if(body.threadId!==session.threadId)refuse('目标与宿主当前对话不一致');
+      return;
+    }
     const state=this.state(),catalog=this.catalog();
     const threads=current.thread&&!catalog.threads.some(t=>t.id===current.thread.id)?[...catalog.threads,current.thread]:catalog.threads;
     const owners=[...state.tasks,...state.jobs,...state.automation.plans,...state.taskSections,...state.planIntakes,...state.versionIntakes,...state.versionRecords,...Object.values(state.attachments??{}),...Object.values(state.capture?.events??{})];
@@ -77,7 +81,7 @@ export class NativePanelSessions{
       const worktreeReceipt=route==='automation/control'&&body.action==='confirm-initial'&&Object.values(state.automation.routes).some(r=>r.projectId===session.projectId&&r.environment==='worktree'&&r.initialDispatch?.planId===body.id&&r.initialDispatch?.taskId===body.taskId);
       if(worktreeReceipt)continue;
       const matches=threads.filter(t=>t.id===id);if(matches.length!==1||matches[0].kind!=='codex'||matches[0].hostId!=='local'||(normalize(matches[0].cwd)!==session.path&&!(worktreeJob&&normalize(matches[0].cwd)===normalize(worktreeJob.workspacePath)))&&!(route==='automation/execution-pool'||state.workspace.executionPools?.[session.projectId]?.lanes.some(l=>l.threadId===id&&normalize(l.path)===normalize(matches[0].cwd))))refuse('目标对话缺失、归属不明或属于其他项目');}
-    if(['tasks/send-current','projects/sync-current','projects/sync-composer','composer/fill','composer/send','composer/submit'].includes(route)&&body.threadId!==session.threadId)refuse('目标与宿主当前对话不一致');
+    if(['tasks/send-current','projects/sync-current','composer/fill','composer/send','composer/submit'].includes(route)&&body.threadId!==session.threadId)refuse('目标与宿主当前对话不一致');
   }
   context(session,pageUrl){return {status:'confirmed',matched:true,kind:session.mode==='thread'?'thread':'project',projectId:session.projectId,threadId:session.threadId,pageUrl};}
 }

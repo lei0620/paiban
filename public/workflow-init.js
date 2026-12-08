@@ -126,52 +126,43 @@ export function legacyProjectSyncRunner(context,storage){
     }finally{pending.delete(id);}
   };
 }
-export function projectSyncRunner(context,storage){
+export function projectSyncRunner(context){
   const pending=new Set();
   return async(next,id,address=location.href)=>{
-    const clientClickedAt=Date.now();
     if(pending.has(id))return {busy:true};pending.add(id);
     try{
       const project=next.projects?.find(p=>p.projectId===id),initial=new URL(address);
-      const refuse=()=>{throw Object.assign(Error('请在当前项目的已有对话中同步'),{notApplied:true});};
+      const refuse=()=>{throw Object.assign(Error('请在当前项目的聊天中填入同步指令'),{notApplied:true});};
       if(!project||project.hostId!=='local'||!project.path||initial.searchParams.get('projectId')!==id)refuse();
       const url=!initial.searchParams.get('threadId')&&context.prepareProjectSync?new URL(await context.prepareProjectSync(initial.href)):initial;
       const threadId=url.searchParams.get('threadId');
       if(url.searchParams.get('projectId')!==id||!threadId)refuse();
-      if(hasQueuedProjectSync(next,id,threadId))throw Object.assign(Error('已有同步请求排队，请在原聊天查看'),{notApplied:true});
-      const key='project-sync-composer:'+id+':'+norm(project.path)+':'+threadId;
-      let requestId=storage.getItem(key);if(!requestId){requestId='project-sync-native-'+crypto.randomUUID();storage.setItem(key,requestId);}
-      let result;
-      try{result=await context.post('projects/sync-composer',{projectId:id,path:project.path,threadId,requestId,clientClickedAt});}
-      catch(error){if(error.notApplied===true)storage.removeItem(key);throw error;}
-      if(['invoked','finished'].includes(result.status))storage.removeItem(key);
-      else throw Error('同步请求的正常按钮操作结果未确认，请核对当前聊天；不会自动重发');
+      const result=await context.post('projects/sync-composer',{projectId:id,threadId,requestId:crypto.randomUUID()});
+      if(result.status!=='filled')throw Error(result.message||'填入结果未确认，请查看当前聊天的输入框。');
       return result;
     }finally{pending.delete(id);}
   };
 }
-function hasQueuedProjectSync(next,id,threadId){return next.service?.projectSyncSending?.queued?.some(row=>row.projectId===id&&row.threadId===threadId);}
 let syncCommandBusy=false;
 function renderProjectSync(){
   const project=state.projects?.find(p=>p.projectId===projectId);
   for(const button of document.querySelectorAll('[data-sync-project]')){
-    const supported=state.service?.nativeProjectSyncSupported===true&&state.service?.nativeComposerSendSupported===true,current=new URL(location.href),hasThread=current.searchParams.get('projectId')===projectId&&!!current.searchParams.get('threadId');
-    const queued=hasQueuedProjectSync(state,projectId,current.searchParams.get('threadId'));
-    button.disabled=syncCommandBusy||queued||!project||project.hostId!=='local'||!project.path||!supported;
-    button.setAttribute('aria-label',syncCommandBusy?'同步项目：正在处理':queued?'同步项目：已排队':'同步项目');button.setAttribute('aria-busy',String(syncCommandBusy));
-    button.title=syncCommandBusy?'正在核对或提交同步请求':!supported?'后端更新完成后可同步项目':queued?'已有同步请求排队，请在原聊天查看':!hasThread?'点击核对旁边的聊天，确认后同步':'在当前聊天的输入框发送同步指令';
+    const supported=state.service?.projectSyncDraftSupported===true;
+    button.disabled=syncCommandBusy||!project||project.hostId!=='local'||!project.path||!supported;
+    button.setAttribute('aria-label','填入同步指令');button.setAttribute('aria-busy',String(syncCommandBusy));
+    button.title=syncCommandBusy?'正在填入同步指令…':!supported?'后端更新完成后可填入同步指令':'填入当前聊天的输入框，手动发送';
   }
 }
 function initProjectSync(){
-  const button=document.createElement('button');button.type='button';button.dataset.syncProject='';button.className='project-sync-shortcut';button.setAttribute('aria-label','同步项目');
+  const button=document.createElement('button');button.type='button';button.dataset.syncProject='';button.className='project-sync-shortcut';
   button.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path class="sync-arrow-up" d="M7 20V4m-4 4 4-4 4 4"/><path class="sync-arrow-down" d="M17 4v16m-4-4 4 4 4-4"/></svg>';
   document.querySelector('.heading-actions').prepend(button);
-  const run=projectSyncRunner(api,{getItem:key=>localStorage.getItem(key),setItem:(key,value)=>localStorage.setItem(key,value),removeItem:key=>localStorage.removeItem(key)});
+  const run=projectSyncRunner(api);
   document.addEventListener('click',async e=>{
-    if(!e.target.closest('[data-sync-project]')||syncCommandBusy)return;
+    const target=e.target.closest('[data-sync-project]');if(!target||target.disabled||syncCommandBusy)return;
     const id=projectId;syncCommandBusy=true;renderProjectSync();
-    try{await run(state,id,location.href);await api.load();}
-    catch(error){api.notice(error.message+(error.notApplied===true?'；本次未发送同步请求。':'；同步结果请在原对话查看。'),true);}
+    try{await run(state,id,location.href);}
+    catch(error){api.notice(error.message,true);}
     finally{syncCommandBusy=false;renderProjectSync();}
   });renderProjectSync();
 }

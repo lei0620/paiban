@@ -1006,7 +1006,7 @@ body.workspace-settings-open main > footer { display:none !important; }
 
 /* R182: content spacing islands. Workspace bars and unrelated dialogs keep
    their existing layout. Parent gaps own block spacing; children do not add it. */
-#board, #referenceList, :is(#editor,#detail,#sectionEditor,#recognitionDialog,#sourceImageDialog,.board-group-dialog) {
+#board, #referenceList, :is(#editor,#detail,#sectionEditor,#recognitionDialog,#sourceImageDialog,#referenceEditor,.board-group-dialog) {
   --content-tight:4px;
   --content-element:8px;
   --content-group:12px;
@@ -1122,13 +1122,25 @@ body.workspace-settings-open main > footer { display:none !important; }
 .reference-content p {white-space:pre-wrap;line-height:1.6}
 .reference-content .card-actions {display:flex;align-items:center;justify-content:flex-end;margin-top:10px}
 #referenceEditor,#referenceTagManager {width:min(540px,calc(100vw - 24px));max-height:calc(100dvh - 24px);overflow:auto}
-.reference-fields {display:grid;gap:8px}
-.reference-fields :is(input,textarea) {width:100%;min-width:0}
-.reference-tag-field {min-width:0;margin:0;padding:8px 0;border:0}
-.reference-tag-field legend {padding:0}
+#referenceEditor {padding:var(--content-block)}
+#referenceForm>.dialog-layout-heading {flex-wrap:nowrap;margin:0 0 var(--content-element);padding:0 3px}
+#referenceEditorTitle {flex:1;margin:0}
+#referenceForm>.reference-fields {display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:var(--content-group);padding:var(--content-tight) 3px;scroll-padding-block:var(--content-element)}
+.reference-fields :is(label,.reference-tag-field,.reference-attachment-field) {display:grid;min-width:0;gap:var(--content-tight);margin:0}
+.reference-fields :is(input,textarea,select) {width:100%;min-width:0;margin:0}
+.reference-tag-field {padding:0;border:0}
+.reference-tag-field legend {margin-bottom:var(--content-tight);padding:0;color:#5a6066;font-size:13px;font-weight:550}
 .reference-tag-input {display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:6px}
 .reference-tag-input input {width:100%;min-width:0}
-.reference-tag-choices {display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;max-height:160px;overflow:auto;padding:2px}
+.reference-tag-field .reference-tag-input {grid-template-columns:minmax(0,1fr) auto;align-items:stretch}
+.reference-tag-field .reference-tag-input button {height:auto}
+.reference-tag-choices {display:flex;flex-wrap:wrap;gap:6px;max-height:160px;overflow:auto;padding:2px}
+.reference-tag-choices:empty,#referenceEditorFiles:empty,#referenceError:empty {display:none}
+#referenceEditorFiles {display:grid;gap:var(--content-tight)}
+#referenceEditorFiles .reference-file+.reference-file {padding-top:var(--content-tight);border-top:1px solid var(--line)}
+#referenceForm>.dialog-footer {margin-top:var(--content-element);padding:var(--content-element) 3px 3px;border-top:1px solid var(--line)}
+#referenceError {flex-basis:100%;max-height:12dvh;margin:0;overflow:auto;overflow-wrap:anywhere}
+#removeProjectReference {margin-inline-end:auto}
 .reference-tag-choice {max-width:100%;min-height:30px;padding:4px 9px;border-radius:99px;overflow-wrap:anywhere}
 .reference-tag-choice[aria-pressed=true] {border-color:var(--accent);background:#fff2bf;color:#513a02}
 .reference-tag-choice[aria-pressed=true]::before {content:'✓ ';font-weight:650}

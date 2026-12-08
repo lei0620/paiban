@@ -16,6 +16,12 @@ export const legacyDirectSyncPrompt=`同步当前原项目，直接在本对话�
 export const directSyncPrompt=legacyDirectSyncPrompt.replace('报告同步方向、远端SHA、待办/附件及本机加载结果','若原面板已经支持 projectBoardSyncSupported，走原 /api/sync/run 入口时附上本机核对过的当前 projectId，一次同步待办及该项目的看板和资料。报告同步方向、远端SHA、待办/看板/资料/附件及本机加载结果');
 const reject=(message,cause)=>{throw Object.assign(Error(message),{notApplied:true,...(cause?.code?{code:cause.code}:{}),...(cause?.bytes?{bytes:cause.bytes,limitBytes:cause.limitBytes}: {})});};
 export const directSyncText=(project,prompt=directSyncPrompt)=>prompt+sourceContext(project);
+const syncDraftPrompt='按现有配置，在本对话增量同步当前项目的源码、待办、看板和资料（含附件）。保留本地改动和在途任务，遇到冲突先报告。完成后简报同步方向、远端 SHA 和结果。';
+const syncDraftSource=syncDraftPrompt+'\n源码目录为 ';
+export function projectSyncDraftText(project){
+  if(project?.sourcePath&&normalize(project.sourcePath)!==normalize(project.path))return syncDraftSource+project.sourcePath;
+  return syncDraftPrompt;
+}
 const nativeReceiptMarker='\n\n[LEIX 同步回执标识]\n';
 const requestIdPattern=/^project-sync-[a-zA-Z0-9-]{1,70}$/;
 const validReceiptTurnId=id=>typeof id==='string'&&id.length>0&&id.length<=100;
@@ -23,6 +29,11 @@ const composerSyncText=(prompt,id)=>prompt+nativeReceiptMarker+id;
 const nativeReceipt=record=>record.nativeReceiptVersion===1&&requestIdPattern.test(record.id)&&[directSyncPrompt,legacyDirectSyncPrompt].some(prompt=>record.dispatchPrompt===composerSyncText(directSyncText(record,prompt),record.id));
 export function isDirectSyncText(text){
   if(typeof text!=='string')return false;
+  if(text===syncDraftPrompt)return true;
+  if(text.startsWith(syncDraftSource)){
+    const source=text.slice(syncDraftSource.length);
+    return path.isAbsolute(source)&&!/[\r\n]/.test(source);
+  }
   const marker=text.indexOf(nativeReceiptMarker);
   if(marker>=0){if(marker!==text.lastIndexOf(nativeReceiptMarker)||!requestIdPattern.test(text.slice(marker+nativeReceiptMarker.length)))return false;text=text.slice(0,marker);}
   for(const prompt of [directSyncPrompt,legacyDirectSyncPrompt]){

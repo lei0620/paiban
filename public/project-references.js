@@ -14,17 +14,16 @@ export function initProjectReferences({read,post,upload,attachmentList,hydrateIm
   document.getElementById('projectView').append(section);
 
   const dialog=document.createElement('dialog');
-  dialog.id='referenceEditor';dialog.setAttribute('aria-labelledby','referenceEditorTitle');
-  dialog.innerHTML=`<form id="referenceForm"><div class="dialog-heading"><h2 id="referenceEditorTitle">新建记录</h2><button type="button" id="closeReferenceEditor" aria-label="关闭记录编辑">×</button></div>
-    <div class="reference-fields"><label id="referenceGroupField" ${grouped?'':'hidden'}>分组 <select name="group"></select></label><label>标题 <input name="title" maxlength="120" placeholder="选填"></label>
-      <label>内容 <textarea name="body" maxlength="12000" rows="5" placeholder="记下灵感、想法或资料"></textarea></label>
+  dialog.id='referenceEditor';dialog.className='dialog-shell';dialog.setAttribute('aria-labelledby','referenceEditorTitle');
+  dialog.innerHTML=`<form id="referenceForm" class="dialog-layout-root"><div class="dialog-heading dialog-layout-heading"><h2 id="referenceEditorTitle">新建记录</h2><button type="button" id="closeReferenceEditor" aria-label="关闭记录编辑">×</button></div>
+    <div class="reference-fields dialog-scroll"><label id="referenceGroupField" ${grouped?'':'hidden'}>分组 <select name="group"></select></label><label>标题 <input name="title" maxlength="120" placeholder="选填"></label>
+      <label>内容 <textarea name="body" maxlength="12000" rows="4" placeholder="记下灵感、想法或资料"></textarea></label>
       <label>链接 <input name="url" type="url" maxlength="2048" placeholder="https://"></label>
       <fieldset class="reference-tag-field"><legend>标签</legend><div class="reference-tag-input">
         <input id="referenceTagInput" type="text" maxlength="32" placeholder="搜索或输入新标签" aria-label="搜索或输入新标签">
         <button id="addReferenceEditorTag" type="button">添加</button></div><div id="referenceTagChoices" class="reference-tag-choices" role="group" aria-label="可选标签"></div></fieldset>
-      <label>附件 <input name="files" type="file" multiple></label><div id="referenceEditorFiles"></div>
-      <p id="referenceError" class="error" role="alert"></p></div>
-    <div class="dialog-actions"><button type="button" id="removeProjectReference" hidden>移除记录</button><button class="primary" type="submit">保存记录</button></div></form>`;
+      <div class="reference-attachment-field"><label>附件 <input name="files" type="file" multiple></label><div id="referenceEditorFiles"></div></div></div>
+    <div class="dialog-footer"><p id="referenceError" class="error" role="alert"></p><button type="button" id="removeProjectReference" hidden>移除记录</button><button class="primary" type="submit">保存记录</button></div></form>`;
   document.body.append(dialog);
   const manager=document.createElement('dialog');
   manager.id='referenceTagManager';manager.setAttribute('aria-labelledby','referenceTagManagerTitle');
@@ -136,7 +135,9 @@ export function initProjectReferences({read,post,upload,attachmentList,hydrateIm
     get('referenceEditorTitle').textContent=row?'编辑记录':'新建记录';
     form.elements.title.value=row?.title??'';form.elements.body.value=row?.body??'';
     form.elements.url.value=row?.url??'';
-    get('removeProjectReference').hidden=!row;get('referenceError').textContent='';renderTagChoices();renderFiles();dialog.showModal();form.elements.body.focus();
+    get('removeProjectReference').hidden=!row;get('referenceError').textContent='';renderTagChoices();renderFiles();dialog.showModal();
+    form.querySelector('.reference-fields').scrollTop=0;
+    form.elements.body.focus({preventScroll:true});
   }
 
   function setBusy(value){
