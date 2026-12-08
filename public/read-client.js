@@ -47,7 +47,7 @@ export class PanelReader{
       const owners=new Map();for(const owner of [...(old.owners??[]),...(value.owners??[])])owners.set(owner.id,{...owner,history:[...(owners.get(owner.id)?.history??[]),...(owner.history??[])]});
       value={...value,items:[...old.items,...value.items],related:[...(old.related??[]),...(value.related??[])],jobs:[...(old.jobs??[]),...(value.jobs??[])],owners:[...owners.values()]};
     }
-    else if(!more&&old?.revision===value.revision&&old.items.length>value.items.length)value=old;
+    else if(!more&&old?.revision===value.revision&&old.items.length>value.items.length)value={...old,parallelReview:value.parallelReview};
     this.pages.set(key,value);return value;
   }
   async detail(projectId,id){const value=await this.get('task',{projectId,id});this.details.set(projectId+':'+id,value);return value;}
@@ -82,6 +82,7 @@ export class PanelReader{
     if(mode==='versions'){state.versionRecords=versions.items;state.query.versions=versions;}
     for(const t of this.choices.get(projectId)??[])if(!taskMap.has(t.id))mergeTask(t);
     for(const id of new Set([...selectedIds,...(detailId?[detailId]:[])])){
+      if(id!==detailId&&taskMap.get(id)?._listed)continue;
       try{const detail=await this.detail(projectId,id);mergeTask(detail.task);if(detail.job)jobMap.set(detail.job.id,detail.job);}
       catch(e){if(e.status!==404)throw e;this.details.delete(projectId+':'+id);taskMap.delete(id);}
     }

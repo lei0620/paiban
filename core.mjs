@@ -1,10 +1,11 @@
 import {handoffPending,handoffLockReason} from './handoff-state.mjs';
 import {scopeConflict} from './execution-scope.mjs';
 import {modelKeyOf,modelLabel} from './model-routing.mjs';
-import {awaitsReply} from './public/rounds.js';
+import {serialHead,sharesParallelLane} from './execution-lanes.mjs';
 import {messageText,sameDispatchText,CURRENT_THREAD_DELIVERY,dispatchQueueJobs,trackedCurrentThread,steeringCurrentThread,steeringInputIndex,taskIdCurrentThread} from './dispatch-state.mjs';
 export const normalize=p=>(p??'').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 export const sourcePathOf=project=>project.sourcePath||project.path;
+export const executionPath=job=>job.workspacePath??job.path;
 // Source roots are local queue projections. Never change the durable entry
 // path: thread ownership and replayed delivery payloads still use that path.
 export function sourceAwareJob(state,job){
@@ -50,7 +51,9 @@ export function matchingTurn(turns,job){
   }
   if(job.turnId)return turns.find(t=>t.id===job.turnId);
   if(job.dispatchVersion===2){
-    const index=turns.findIndex(t=>t.id===job.baseline),fresh=job.deliveryKind==='create'?turns:index<0?[]:turns.slice(0,index);
+    const prompt=job.routedDispatchPrompt??job.dispatchPrompt;
+    const firstRetainedTurn=job.retainThread&&job.baseline==null&&job.correlationToken&&prompt?.includes(job.correlationToken);
+    const index=turns.findIndex(t=>t.id===job.baseline),fresh=job.deliveryKind==='create'||firstRetainedTurn?turns:index<0?[]:turns.slice(0,index);
     const matches=fresh.filter(t=>t.items?.some(i=>(i.type==='userMessage'||i.type==='functionCallOutput'&&/^(?:.*__)?(?:send_message_to_thread|create_thread)$/.test(i.name??''))&&sameDispatchText(messageText(i),job.routedDispatchPrompt??job.dispatchPrompt)));
     return matches.length===1?matches[0]:undefined;
   }
@@ -83,7 +86,7 @@ export function jobTurnPatch(job,turn,models){
   if(currentThreadActiveObserved!==undefined)patch.currentThreadActiveObserved=currentThreadActiveObserved;
   const final=status==='running'?'':(turn.items??[]).filter(i=>i.type==='agentMessage'&&['final','final_answer'].includes(i.phase)).map(i=>i.text??'').join('\n\n');
   if(status!=='running')Object.assign(patch,{finishedAt:at,result:final,finalResult:final});
-  patch.awaitingUser=rawStatus==='waitingForInput'||status==='completed'&&awaitsReply(final);
+  patch.awaitingUser=rawStatus==='waitingForInput'||turn.awaitingUser===true||turn.items?.some(item=>item.type==='requestUserInput'&&item.status==='pending')===true;
   if(patch.awaitingUser)patch.message='等待你的回复';
   if(turn.model){const actual=modelKeyOf(turn.model,models);patch.modelActual=turn.model;patch.modelMismatch=job.modelKey&&actual&&actual!==job.modelKey?'本轮实际由「'+modelLabel(actual,models)+'」执行，登记为「'+modelLabel(job.modelKey,models)+'」':'';}
   return patch;
@@ -116,6 +119,10 @@ export function queuedJobLocalReason(job,{jobs,tasks=[],plans=[],bindings,valida
   const handoff=handoffLockReason(tasks,job,job);if(handoff)return handoff;
   const changed=validateJob?.(job);if(changed)return changed;
   if(job.autoPlanId&&plans.find(p=>p.id===job.autoPlanId)?.status!=='active')return '自动计划已暂停';
+  if(job.executionLane==='serial'){
+    const serialJobs=jobs.some(row=>row.id===job.id)?jobs:[...jobs,job];
+    if(serialHead({tasks,jobs:serialJobs,automation:{plans}},job.projectId)?.taskId!==job.taskId)return '等待顺序组前面的卡片结束';
+  }
   if((job.dependencyIds??[]).some(id=>!dependencySatisfied(tasks.find(t=>t.id===id),jobs,job.dependencyGate)))return '等待前置任务满足放行条件';
   const active=jobs.filter(j=>['sending','submitted','running','uncertain'].includes(j.status));
   if(active.some(j=>(job.operation==='project-adopt'||j.operation==='project-adopt')&&sourcePathsOverlap(job,j)))return '项目接入占用整个仓库，等待相关目录空闲';
@@ -130,7 +137,7 @@ export function queuedJobReason(job,context){
   if(catalogSource==='local-app-server')return '桌面对话列表暂不可用；本机只读目录可查看任务，派发等待桌面恢复';
   const local=queuedJobLocalReason(job,context);if(local)return local;
   const active=jobs.filter(j=>['sending','submitted','running','uncertain'].includes(j.status));
-  if(catalogSource!=='panel-managed'&&!job.connectionTest&&threads.some(t=>(job.sourcePath?sourcePathsOverlap(job,{path:t.cwd}):normalize(t.cwd)===normalize(job.path))&&busy(t.status)&&!active.some(j=>j.threadId===t.id&&parallelCompatible(job,j,tasks))))return '项目有未纳入并行关系的对话执行，等待空闲';
+  if(catalogSource!=='panel-managed'&&!job.executionLane&&!job.connectionTest&&threads.some(t=>(job.sourcePath?sourcePathsOverlap(job,{path:t.cwd}):normalize(t.cwd)===normalize(job.path))&&busy(t.status)&&!active.some(j=>j.threadId===t.id&&parallelCompatible(job,j,tasks))))return '项目有未纳入并行关系的对话执行，等待空闲';
   return '';
 }
 export async function prepareQueuedJob(job,getQueue,read){
@@ -153,7 +160,7 @@ export async function prepareQueuedJob(job,getQueue,read){
 }
 export function queuedThreadReason(job,before){
   const thread=before?.thread,status=typeof thread?.status==='string'?thread.status:thread?.status?.type;
-  if(thread?.id!==job.threadId||!thread.cwd||normalize(thread.cwd)!==normalize(job.path)||(thread.kind&&thread.kind!=='codex')||(thread.hostId&&thread.hostId!=='local'))return '无法确认执行对话及项目，请刷新后核对';
+  if(thread?.id!==job.threadId||!thread.cwd||normalize(thread.cwd)!==normalize(executionPath(job))||(thread.kind&&thread.kind!=='codex')||(thread.hostId&&thread.hostId!=='local'))return '无法确认执行对话及项目，请刷新后核对';
   if(steeringCurrentThread(job)){
     if(status==='waitingForApproval'||before.turns?.some(t=>(t.status?.type??t.status)==='waitingForApproval'))return '原对话正在等待审批，请先在 Codex 处理';
     if(status==='idle')return '';
@@ -171,8 +178,8 @@ export function queuedThreadReason(job,before){
   return '';
 }
 export function dependencySatisfied(task,jobs,gate='completed'){
-  if(!task||handoffPending(task))return false;if(task.status==='done')return true;
-  return gate==='completed'&&!task.archivedAt&&task.status==='review'&&jobs.some(j=>j.id===task.currentJobId&&j.taskId===task.id&&j.status==='completed'&&j.turnId&&!j.awaitingUser);
+  if(!task||task.archivedAt||handoffPending(task))return false;if(task.status==='done')return true;
+  return gate==='completed'&&!task.execution?.requireReview&&task.status==='review'&&jobs.some(j=>j.id===task.currentJobId&&j.taskId===task.id&&j.status==='completed'&&j.turnId&&!j.awaitingUser);
 }
 export function parallelCompatible(a,b,tasks=[]){
   return !parallelConflict(a,b,tasks);
@@ -183,8 +190,21 @@ function relatedTasks(a,b,tasks){
 }
 export function parallelConflict(a,b,tasks=[]){
   const left=normalize(a.path),right=normalize(b.path),sameProject=left===right;
+  if(a.threadId&&a.threadId===b.threadId)return '同一聊天的任务按顺序执行';
+  if(!a.syncReceipt&&!b.syncReceipt&&!a.operation&&!b.operation&&sharesParallelLane(a,b)){
+    if(a.resourceKey&&a.resourceKey===b.resourceKey)return '共用资源，等待另一项结束';
+    if(!a.isolatedWorktree&&!b.isolatedWorktree&&normalize(executionPath(a))===normalize(executionPath(b))&&a.writePaths?.length&&b.writePaths?.length)
+      return scopeConflict(a.writePaths,b.writePaths);
+    return '';
+  }
+  if(a.poolLane&&b.poolLane&&a.resourceKey&&a.resourceKey===b.resourceKey)return '共用资源，等待上一项结束';
+  if((a.poolLane||b.poolLane)&&sourcePathsOverlap({path:executionPath(a)},{path:executionPath(b)}))return '共用工作目录，等待上一项结束';
   if(!sourcePathsOverlap(a,b))return '';
   if(a.syncReceipt||b.syncReceipt)return '同项目或关联源码的同步回执待核对';
+  if(a.poolLane&&b.poolLane&&a.projectId===b.projectId){
+    if(!a.allowParallel||!b.allowParallel||relatedTasks(a,b,tasks))return '同项目任务按顺序执行，等待上一项结束';
+    return '';
+  }
   if(a.status==='uncertain'||b.status==='uncertain')return '存在未决执行，等待核对';
   if(a.sourcePath||b.sourcePath)return '源码目录关联占用整个仓库，等待相关目录空闲';
   if(!a.allowParallel||!b.allowParallel)return '同项目任务按顺序执行，等待上一项结束';

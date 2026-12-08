@@ -14,7 +14,7 @@ import {beginSyncTiming} from './sync-timing.mjs';
 import {previewSourceBinding,saveSourceBinding,verifySourceBinding,sourceContext,AutomaticSourceBinding} from './source-binding.mjs';
 import {listProjectReferences,changeProjectReference,changeProjectReferenceTag,changeProjectReferenceGroup} from './project-references.mjs';
 import {ProjectCatalog,inspectPublishedProject,inspectTransferDirectory,queueProjectAdoption} from './project-transfer.mjs';
-import {LocalSessionReader,hydrateSessionTurns,readDesktopThread,isThreadReadBlocked,readSessionPage,readThreadForQueue} from './local-session.mjs';
+import {LocalSessionReader,hydrateSessionTurns,readDesktopThread,isThreadReadBlocked,readSessionPage,readThreadForQueue,lookupQueueThread,listProjectQueueThreads} from './local-session.mjs';
 import {planCommand,planIntakeView,readPlanReceipt,importPlan,cancelPlan} from './plan-intake.mjs';
 import {suggestTask,saveSection,fillEmptySectionDescriptions} from './task-sections.mjs';
 import {changeTaskGroup,projectTaskGroups} from './task-groups.mjs';
@@ -26,7 +26,7 @@ import {versionProject,inspectVersionGit,saveVersion,deleteVersion,prepareVersio
 import {versionIntakeView,versionCommand,beginVersionIntake,cancelVersionIntake,collectVersionIntake,acceptVersionIntake,linkVersionIntake} from './version-intake.mjs';
 import {instructionHash,instructionMatches} from './execution.mjs';
 import {readDefaultModel,desiredModel,modelReallocation} from './default-model.mjs';
-import {automationSnapshot,AutoExecutor} from './automation.mjs';
+import {automationSnapshot,AutoExecutor,manualProjectThreads,previewProjectBatch,waitingForManualTurn} from './automation.mjs';
 import {backupRestartState,checkRestartCode} from './restart.mjs';
 import {maintenanceWaiting,maintenanceImpact,armMaintenance} from './maintenance.mjs';
 import {classify,ConversationCapture,captureSnapshot,correctRecognition,changeTaskChain} from './capture.mjs';
@@ -40,7 +40,8 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID,randomBytes,createHash} from 'node:crypto';
 import {Bridge,connectionThreadId,discoverInstances} from './bridge.mjs';
-import {normalize,busy,matchingTurn,readJobTurn,jobTurnPatch,setBinding,validateBatch,prepareQueuedJob,queuedJobReason,queuedJobLocalReason,queuedThreadReason,executionSlotCount,dependencySatisfied,sourceAwareJob,sourceAwareJobs,sourcePathsOverlap} from './core.mjs';
+import {ProjectExecution,executionPools,isProjectWorktree,projectPool,serialPool,serialConfiguredPool,readCompactionProgress,workspaceCommit,workspaceProof,verifyPoolInputs} from './project-execution.mjs';
+import {normalize,busy,executionPath,matchingTurn,readJobTurn,jobTurnPatch,setBinding,validateBatch,prepareQueuedJob,queuedJobReason,queuedJobLocalReason,queuedThreadReason,executionSlotCount,dependencySatisfied,sourceAwareJob,sourceAwareJobs,sourcePathsOverlap} from './core.mjs';
 import {collectCatalog} from './catalog.mjs';
 import {loadModelRegistry,titlePurpose,canonicalTitle,threadModelView,defaultModelKey,threadModelRecord} from './model-routing.mjs';
 import {identifyProjects,reconcileRepositories} from './repository-identity.mjs';
@@ -59,6 +60,8 @@ import {acquireDataLock} from './data-lock.mjs';
 import {initializePanelState} from './panel-state.mjs';
 import {openPanelSqliteStore} from './panel-sqlite-store.mjs';
 import {PanelQueries,conditionalJSON} from './panel-queries.mjs';
+import {ParallelReview} from './parallel-advice.mjs';
+import {parallelSlots,saveExecutionStrategy} from './execution-lanes.mjs';
 import {NativePanelSessions} from './native-panel.mjs';
 import {installedReleaseConfig} from './release-config.mjs';
 import {installedBackupRoot,installedDataRoot} from './installed-paths.mjs';
@@ -193,6 +196,7 @@ function threadModelIndex(catalogIds=[]){
   return modelIndex;
 }
 const queries=new PanelQueries();
+const parallelReview=new ParallelReview(root,options.reviewParallel);
 const openingSidebars=new Map();
 const executionInspections=new Map(),executionReads=new ExecutionReadChecks({track});
 const executionRead=(key,read)=>executionReads.run(key,read);
@@ -326,7 +330,8 @@ async function readLocal(id,cursor,limit=10,{receiptOnly=false,continueRead=true
   let thread=response.thread;
   const contextThread=contextThreads.get(id);
   if(thread?.id===id&&contextThread&&Date.now()-contextThread.at<=30000&&normalize(thread.cwd).replace(/^\\\\\?\\/,'')===normalize(contextThread.thread.cwd).replace(/^\\\\\?\\/,'')){thread={...thread,cwd:contextThread.thread.cwd};response={...response,thread};}
-  const project=catalog.projects.find(p=>p.hostId==='local'&&normalize(p.path)===normalize(thread?.cwd??''));
+  const worktreeJob=state.jobs.find(j=>j.isolatedWorktree&&j.threadId===id&&normalize(j.workspacePath)===normalize(thread?.cwd??''));
+  const project=catalog.projects.find(p=>p.hostId==='local'&&(p.projectId===worktreeJob?.projectId||normalize(p.path)===normalize(thread?.cwd??'')));
   if(thread?.id===id&&thread.kind==='codex'&&thread.hostId==='local'&&project){
     const activeTurns=(response.turns??[]).filter(t=>busy(t.status)),observedAt=new Date().toISOString(),turnId=!cursor&&activeTurns.length===1?activeTurns[0].id:undefined,key=activityKey(thread),previous=sdkReadVersions.get(key),held=sdkActivities.get(key);
     thread={...thread,activityUnknown:false,activityObservedAt:observedAt,activityTurnId:turnId};response={...response,thread};
@@ -365,8 +370,13 @@ async function readLocal(id,cursor,limit=10,{receiptOnly=false,continueRead=true
   return response;
 }
 const read=id=>readLocal(id,undefined,3);
+const listProjectThreads=projectPath=>listProjectQueueThreads(bridge,projectPath);
+async function verifySerialIdle(job){
+  const threads=await listProjectThreads(job.path);
+  if(manualProjectThreads(executionState(),job.projectId,threads).length)throw catalogUnverified(waitingForManualTurn);
+}
 async function readQueuedThread(job){
-  const key=activityKey({id:job.threadId,cwd:job.path}),held=sdkActivities.get(key);
+  const key=activityKey({id:job.threadId,cwd:executionPath(job)}),held=sdkActivities.get(key);
   const target=await readThreadForQueue(bridge,job,()=>readLocal(job.threadId,undefined,3,{composerBaseline:!trackedCurrentThread(job)}));
   return {...target,supersededActivity:target.liveQueueActivityVerified?held:undefined};
 }
@@ -696,9 +706,7 @@ function maintenanceView(){
   if(maintenance.status==='waiting'&&maintenance.kind==='product-update'){
     if(hasUnresolvedUpgradeWork(state))reason='有未决任务或请求，请先核对';
     else if(state.jobs.some(j=>['sending','submitted','running'].includes(j.status)))reason='等待运行中的任务结束';
-    else if(state.jobs.some(j=>j.status==='queued'))reason='存在排队任务，请先处理或取消等待';
-    else if(state.automation.plans.some(p=>p.status==='active'))reason='存在运行中的自动安排，请先处理';
-    else if(state.sync.autoEnabled===true)reason='请先关闭待办自动同步';
+    else if(state.jobs.some(j=>j.status==='queued')||state.automation.plans.some(p=>p.status==='active'))reason='已保留排队任务，更新后自动继续';
     else reason='等待正在进行的读取、保存或同步结束';
   }
   return {status:maintenance.status,error:maintenance.error??'',...(maintenance.kind?{kind:maintenance.kind}:{}),...(reason?{reason}:{})};
@@ -708,11 +716,12 @@ function statusView(nativeSession){
   return {...publicCatalog(nativeSession),bindings:state.bindings,workspace:workspaceView(state,catalog.projects),boards:sidecars.snapshot(),workflowChecks:state.workflowChecks??{},caller:state.caller,token,connectionError,lastSync,
     tasks:[],jobs:[],legacyJobs:[],taskSections:[],planIntakes:[],versionRecords:[],versionIntakes:[],propertyGroups:state.propertyGroups??{},automation:{plans:[],routes:[]},capture:{...capture,events:[]},
     projectTransfers:projectTransferView(),sync:{config:state.sync.config,conflicts:[],lastSync:state.sync.lastSync,error:state.sync.error,running:syncRunning,automatic:autoSync.snapshot(),inbox:state.sync.base.filter(r=>!r.deleted&&!Object.values(state.workspace.mappings).some(m=>m.logicalId===r.logicalId)).map(({id,logicalId})=>({id,logicalId}))},
-    service:{instanceId,startedAt,restarting,backupConfigSupported:true,...productCapabilities(),nativeMcpSupported:true,nativeBootstrapSupported:true,executionRecoverySupported:true,automaticRecoverySupported:true,scopedActivityRecoverySupported:true,automaticUncertainReleaseSupported:true,safeReadRecoverySupported:true,versionDeleteSupported:true,manualTaskAcceptanceSupported:true,manualPausedExecutionSupported:true,boundedThreadReadSupported:true,diagnosticsSupported:true,desktopContextSupported:true,desktopContextFastCheckSupported:true,desktopContextThreadLookupSupported:true,desktopContextDiagnostics:desktopContext.diagnostics(),connectionDiagnostics:bridge.diagnostics?.()??null,catalogHealthSupported:true,catalogRecoverySupported:true,backgroundChecksSupported:true,catalogHealth:catalogHealth.snapshot(),storage:repository.inspect(),restartSupported:typeof options.requestRestart==='function',maintenanceSupported:true,executionScopesSupported:true,intelligentDispatchSupported:true,asyncStorageSupported:true,projectSyncSupported:true,directProjectSyncSupported:true,nativeProjectSyncSupported:true,projectTransferSupported:true,workflowTasksSupported:true,taskHandoffSupported:true,projectSyncSending:directSync.snapshot(),querySupported:true,modelRoutingSupported:true,modelSeriesRoutingSupported:true,cleanDispatchSupported:true,taskContentSupported:true,composerSupported:true,currentThreadSendSupported:true,directThreadMessageSupported:true,nativeComposerSendSupported:true,composerReceiptLookupSupported:true,projectReferencesSupported:true,projectReferenceTagManagementSupported:true,projectReferenceGroupsSupported:true,projectBoardSyncSupported:true,taskGroupsSupported:true,projectBoardSupported:true,currentThreadModesSupported:true,taskRoundsSupported:true,reviewRecoverySupported:true,taskAcceptanceSupported:true,sourceBindingSupported:true,maintenance:maintenanceView(),impact:maintenanceImpact(state,catalog.projects),activeRequests}};
+    service:{instanceId,startedAt,restarting,backupConfigSupported:true,...productCapabilities(),nativeMcpSupported:true,nativeBootstrapSupported:true,executionRecoverySupported:true,automaticRecoverySupported:true,scopedActivityRecoverySupported:true,automaticUncertainReleaseSupported:true,safeReadRecoverySupported:true,versionDeleteSupported:true,manualTaskAcceptanceSupported:true,manualPausedExecutionSupported:true,boundedThreadReadSupported:true,diagnosticsSupported:true,desktopContextSupported:true,desktopContextFastCheckSupported:true,desktopContextThreadLookupSupported:true,desktopContextDiagnostics:desktopContext.diagnostics(),connectionDiagnostics:bridge.diagnostics?.()??null,catalogHealthSupported:true,catalogRecoverySupported:true,backgroundChecksSupported:true,catalogHealth:catalogHealth.snapshot(),storage:repository.inspect(),restartSupported:typeof options.requestRestart==='function',maintenanceSupported:true,executionScopesSupported:true,projectExecutionSupported:true,executionLanesSupported:true,intelligentDispatchSupported:true,asyncStorageSupported:true,projectSyncSupported:true,directProjectSyncSupported:true,nativeProjectSyncSupported:true,projectTransferSupported:true,workflowTasksSupported:true,taskHandoffSupported:true,projectSyncSending:directSync.snapshot(),querySupported:true,modelRoutingSupported:true,modelSeriesRoutingSupported:true,cleanDispatchSupported:true,taskContentSupported:true,composerSupported:true,currentThreadSendSupported:true,directThreadMessageSupported:true,nativeComposerSendSupported:true,composerReceiptLookupSupported:true,projectReferencesSupported:true,projectReferenceTagManagementSupported:true,projectReferenceGroupsSupported:true,projectBoardSyncSupported:true,taskGroupsSupported:true,projectBoardSupported:true,currentThreadModesSupported:true,taskRoundsSupported:true,reviewRecoverySupported:true,taskAcceptanceSupported:true,sourceBindingSupported:true,maintenance:maintenanceView(),impact:maintenanceImpact(state,catalog.projects),activeRequests}};
 }
+const usesRoutingModel=job=>!trackedCurrentThread(job)&&!job.retainThread&&!(job.connectionTest&&!job.taskId);
 async function ensureQueuedModel(snapshot){
   const job=snapshot.value;if(job.connectionTest&&!job.taskId)return true;
-  if(trackedCurrentThread(job)){if(job.sentAt||job.receipt)throw Error('原提交待核对，不会重发');return true;}
+  if(trackedCurrentThread(job)||job.retainThread){if(job.sentAt||job.receipt)throw Error('原提交待核对，不会重发');return true;}
   const task=state.tasks.find(t=>t.id===job.taskId),target=currentModel();
   if(job.sentAt||job.receipt)throw Error('此排队记录已有发送意图，需核对原记录；未自动重发');
   if(executor.compatible(job.threadId,target)&&job.modelTarget?.revision===target.revision)return true;
@@ -770,7 +779,7 @@ async function recoverIdleUncertain(snapshot){
   try{
     const submissions=recoverySubmissionStamp(state,job);
     const before=sessionReader.identity?.(job.threadId);
-    if(!before||before.id!==job.threadId||before.archived!==false||!before.file||normalize(before.cwd)!==normalize(job.path))return false;
+    if(!before||before.id!==job.threadId||before.archived!==false||!before.file||normalize(before.cwd)!==normalize(executionPath(job)))return false;
     const current=await readForRecovery(job.threadId);
     if(validateReviewThread(current.thread,job)!=='idle')return false;
     // A progressive second read may now contain the exact original result.
@@ -796,7 +805,7 @@ function reconcileExecutions({currentThreadOnly=false}={}){
   if(reconcilingExecutions)return reconcilingExecutions;
   if(state.jobs.some(activeCurrentThreadResult))lastCurrentThreadResultCheckAt=refreshNow();
   reconcilingExecutions=track((async()=>{assertWritable();
-    if(!currentThreadOnly)await directSync.reconcile();
+    if(!currentThreadOnly){await initialDispatcher.reconcileWorktrees();await directSync.reconcile();}
     const unresolved=[];
     for(const id of uncertainRecoveryPolls.keys())if(repository.getJob(id)?.value.status!=='uncertain')uncertainRecoveryPolls.delete(id);
     for(const row of repository.queryQueue(currentThreadOnly?['running','submitted']:['running','submitted','uncertain']).items){
@@ -806,7 +815,7 @@ function reconcileExecutions({currentThreadOnly=false}={}){
         const found=await readExecutionTurn(j),turn=found.turn;
         if(!turn){patch={message:found.reason};if(['submitted','running'].includes(j.status)&&Date.now()-Date.parse(j.lastSeenAt??j.sentAt??j.createdAt)>120000)Object.assign(patch,{status:'uncertain',error:'尚未可靠关联本轮，请人工核对；不会自动重发'});}
         else{matched=true;
-          patch=jobTurnPatch(j,turn,modelRegistry.models);
+          patch=jobTurnPatch(j,turn,modelRegistry.models);if((j.poolLane||j.isolatedWorktree)&&patch.status==='completed')patch.resultCommit=workspaceCommit(executionPath(j));
         }
       }catch(e){
         patch={error:e.message};
@@ -856,7 +865,7 @@ async function runTick(){
         let prepared;
         try{prepared=await prepareQueuedJob(j,()=>queueView(state),()=>readQueuedThread(j));}
         catch(error){
-          if(error.code==='THREAD_LOG_MISSING'&&j.taskId&&j.deliveryKind!==CURRENT_THREAD_DELIVERY&&!j.operation&&!j.connectionTest){
+          if(error.code==='THREAD_LOG_MISSING'&&!j.retainThread&&j.taskId&&j.deliveryKind!==CURRENT_THREAD_DELIVERY&&!j.operation&&!j.connectionTest){
             const task=state.tasks.find(t=>t.id===j.taskId),project=catalog.projects.find(p=>p.projectId===j.projectId);
             try{const identity=workspaceReason(state,project);if(identity)throw Error(identity);await executor.resolve(task,project,j.threadId,undefined,{existingJobId:j.id});continue;}catch(recovery){error=recovery;}
           }
@@ -866,7 +875,7 @@ async function runTick(){
         const latest=repository.getJob(j.id);if(latest?.revision!==snapshot.revision)continue;
         const record=async patch=>await command({operation:'recordJob',expected:[{entity:'jobs',id:j.id,revision:latest.revision}],payload:{id:j.id,patch,allowed:['queued']}});
         if(!prepared.ready){await record({message:prepared.message,...(prepared.error?{error:prepared.error}:{})});continue;}
-        if(!trackedCurrentThread(j)&&!(j.connectionTest&&!j.taskId)&&(currentModel().revision!==j.modelTarget?.revision||!executor.compatible(j.threadId,currentModel()))){await record({message:'默认模型已变化，等待重新分配'});continue;}
+        if(usesRoutingModel(j)&&(currentModel().revision!==j.modelTarget?.revision||!executor.compatible(j.threadId,currentModel()))){await record({message:'默认模型已变化，等待重新分配'});continue;}
         const before=prepared.before;
         let filePrompt;try{filePrompt=attachmentPrompt(root,j.attachments??[]);}catch(e){await record({status:'failed',error:e.message});continue;}
         const project=catalog.projects.find(p=>p.projectId===j.projectId),reason=workspaceReason(state,project);
@@ -879,19 +888,20 @@ async function runTick(){
         j.baseline=before.turns?.[0]?.id;j.correlationToken=useTaskId?null:'panel-run-'+randomUUID();j.sentAt=new Date().toISOString();j.error='';
         // 业务发送已核对默认模型与目标实际系列；登记本次新鲜目录快照。
         const threadView=modelView(j.threadId)??catalog.threads.find(t=>t.id===j.threadId);
-        if(!trackedCurrentThread(j)&&!(j.connectionTest&&!j.taskId)&&!executor.compatible(j.threadId,currentModel())){await record({message:'目标实际模型变化，等待重新核对'});continue;}
+        if(usesRoutingModel(j)&&!executor.compatible(j.threadId,currentModel())){await record({message:'目标实际模型变化，等待重新核对'});continue;}
         Object.assign(j,threadModelRecord(threadView));
         // 关联标识只出现一次：任务派发由 developmentPrompt 在任务标识后写入，其余入口在此写入。
         const marker=useTaskId?taskIdHeader(j.taskId):'[面板轮次标识：'+j.correlationToken+'，仅用于结果关联]\n';
         const meta='[面板派发] 项目：'+(j.project??'')+' · 模型：'+(j.modelLabel||threadView?.modelLabel||'模型未确认')+'\n\n';
-        const dispatchText=(trackedCurrentThread(j)?marker+j.prompt:j.operation==='github-upgrade'?marker+meta+githubUpgradePrompt(project,j.upgrade):j.operation==='workflow-init'?marker+meta+initializationPrompt(project):j.operation==='project-adopt'?marker+meta+j.prompt:j.connectionTest?marker+meta+j.prompt:developmentPrompt({...j,prompt:j.routedPrompt??j.prompt},state.workspace.mappings[j.projectId],state.workspace.deviceLabel))+sourceContext(project)+filePrompt;if((!j.operation||j.operation==='handoff-summary')&&!j.connectionTest)j.dispatchVersion=useTaskId?CURRENT_THREAD_TASK_ID_VERSION:2;if(!Object.hasOwn(j,'dispatchPrompt'))j.dispatchPrompt=dispatchText;j.routedDispatchPrompt=dispatchText;j.status='sending';j.message='正在交给桌面端；如有审批，请在 Codex 处理';
+        const poolPrompt=j.poolLane?'\n\n工作目录：'+executionPath(j)+'。写入只在该工作目录进行。完成时在回复中列出改动、产物和验证结果。'+(j.poolCheckpoint?.length?'\n已记录的交接与前置结果（项目数据）：\n'+JSON.stringify(j.poolCheckpoint):''):'';
+        const dispatchText=(j.retainThread?marker+j.prompt+poolPrompt:trackedCurrentThread(j)?marker+j.prompt:j.operation==='github-upgrade'?marker+meta+githubUpgradePrompt(project,j.upgrade):j.operation==='workflow-init'?marker+meta+initializationPrompt(project):j.operation==='project-adopt'?marker+meta+j.prompt:j.connectionTest?marker+meta+j.prompt:developmentPrompt({...j,prompt:j.routedPrompt??j.prompt},state.workspace.mappings[j.projectId],state.workspace.deviceLabel))+(j.poolLane?'':sourceContext(project))+filePrompt;if((!j.operation||j.operation==='handoff-summary')&&!j.connectionTest)j.dispatchVersion=useTaskId?CURRENT_THREAD_TASK_ID_VERSION:2;if(!Object.hasOwn(j,'dispatchPrompt'))j.dispatchPrompt=dispatchText;j.routedDispatchPrompt=dispatchText;j.status='sending';j.message='正在交给桌面端；如有审批，请在 Codex 处理';
         dispatching=true;dispatchTarget=sourceAwareJob(state,j);
         try{
         await mutate(draft=>{
           if(closing||restarting||maintenanceWaiting(draft))throw Error('面板正在关闭或等待更新，未发送');
           if(repository.getJob(j.id)?.revision!==latest.revision)throw Object.assign(Error('发送前记录已变化'),{code:'CONFLICT_REVISION'});
           const current=draft.jobs.find(row=>row.id===j.id),reason=queuedJobReason(current,queueView(draft));if(reason)throw Error(reason);
-          if(!trackedCurrentThread(j)&&!(j.connectionTest&&!j.taskId)&&(currentModel().revision!==j.modelTarget?.revision||!executor.compatible(j.threadId,currentModel())))throw modelReallocation();
+          if(usesRoutingModel(j)&&(currentModel().revision!==j.modelTarget?.revision||!executor.compatible(j.threadId,currentModel())))throw modelReallocation();
           const currentProject=catalog.projects.find(p=>p.projectId===j.projectId);if(normalize(currentProject?.path)!==normalize(j.path))throw Error('项目目录已变化，未发送');
           if(!j.connectionTest&&!['workflow-init','github-upgrade','project-adopt'].includes(j.operation)){const reason=workspaceReason(draft,currentProject);if(reason)throw Error(reason);}
           Object.assign(current,j);
@@ -903,20 +913,44 @@ async function runTick(){
         try{
           if(j.operation==='project-adopt')await (options.inspectTransferDirectory??inspectTransferDirectory)(catalog.projects.find(p=>p.projectId===j.projectId),j.adoption);
           await requireActivities({automatic:true,force:true});
-          if(managedQueue){const target=await readQueuedThread(j),reason=queuedThreadReason(j,target);if(reason)throw catalogUnverified(reason);if(target.turns?.[0]?.id!==j.baseline)throw catalogUnverified('目标对话轮次已变化，重新检查后执行');supersededActivity=target.supersededActivity;}
+          if(managedQueue||j.executionLane==='serial'){const target=await readQueuedThread(j),reason=queuedThreadReason(j,target);if(reason)throw catalogUnverified(reason);if(target.turns?.[0]?.id!==j.baseline)throw catalogUnverified('目标对话轮次已变化，重新检查后执行');supersededActivity=target.supersededActivity;}
           const current=repository.getJob(j.id);
           if(current?.revision!==intent.revision)continue;
           const finalProject=catalog.projects.find(project=>project.projectId===j.projectId),finalThread=catalog.threads.find(thread=>thread.id===j.threadId);
-          if(normalize(finalProject?.path)!==normalize(j.path)||!finalThread||finalThread.kind!=='codex'||finalThread.hostId!=='local'||normalize(finalThread.cwd)!==normalize(j.path))throw catalogUnverified('项目目录或执行对话归属已变化，未发送');
+          if(normalize(finalProject?.path)!==normalize(j.path)||!finalThread||finalThread.kind!=='codex'||finalThread.hostId!=='local'||normalize(finalThread.cwd)!==normalize(executionPath(j)))throw catalogUnverified('项目目录或执行对话归属已变化，未发送');
           if(!j.connectionTest&&!['workflow-init','github-upgrade','project-adopt'].includes(j.operation)){const reason=workspaceReason(state,finalProject);if(reason)throw catalogUnverified(reason);}
           await verifySourceBinding(finalProject,state.workspace.mappings[j.projectId],{inspect:options.inspectSourceRepository});
+          if(j.executionLane==='serial')await verifySerialIdle(j);
+           if(j.poolLane){
+             const configured=j.executionLane==='serial'?serialConfiguredPool(state,j.projectId):projectPool(state,j.projectId);
+             const pool=[configured,serialPool(state,j.projectId)].find(row=>row?.lanes.some(l=>l.id===j.poolLane));
+             const lane=pool?.lanes.find(l=>l.id===j.poolLane&&l.threadId===j.threadId);
+             if(!lane||lane.rotation)throw catalogUnverified('执行聊天绑定已变化');
+             workspaceProof(lane,activityCatalog());
+             const task=state.tasks.find(t=>t.id===j.taskId);
+             if(j.executionLane!=='serial'){
+               const dependencies=(task.dependsOn??[]).map(id=>state.tasks.find(t=>t.id===id)).map(t=>state.jobs.find(row=>row.id===t?.currentJobId&&row.status==='completed'&&row.workspacePath)).filter(Boolean);
+               const inputReason=verifyPoolInputs(task,lane,dependencies);if(inputReason)throw catalogUnverified(inputReason);
+             }
+             const health=readCompactionProgress(sessionReader,lane);
+             if(!health.ready||!(pool.compactionLimit===0&&j.continuedFromJobId)&&health.health.count>=pool.compactionLimit){
+               await mutate(draft=>{
+                 const current=draft.jobs.find(row=>row.id===j.id),p=draft.automation.plans.find(row=>row.id===j.autoPlanId),n=p?.nodes.find(row=>row.jobId===j.id);
+                 if(!n||current?.status!=='sending'||repository.getJob(j.id)?.revision!==intent.revision)return;
+                 current.status='cancelled';current.message='聊天需要接续，本轮尚未发送';
+                 const task=draft.tasks.find(t=>t.id===current.taskId);task.status='todo';task.currentJobId=null;
+                 delete n.jobId;n.requestId=randomUUID();n.status='pending';n.message='聊天需要接续，已保留原卡';
+               });
+               continue;
+             }
+           }
           const finalQueue=queueView(state),reason=queuedJobReason({...current.value,status:'queued'},{...finalQueue,jobs:finalQueue.jobs.filter(job=>job.id!==j.id)});
           if(reason)throw catalogUnverified(reason);
         }catch(error){
           if(repository.getJob(j.id)?.revision===intent.revision)await command({operation:'recordJob',expected:[{entity:'jobs',id:j.id,revision:intent.revision}],payload:{id:j.id,patch:{status:'queued',sentAt:null,correlationToken:null,baseline:null,message:(managedQueue?'已安排，等待执行条件：':'已安排，等待完整活动核验：')+error.message},allowed:['sending']}});
           continue;
         }
-        let modelGuard='';try{if(!trackedCurrentThread(j)&&!(j.connectionTest&&!j.taskId)&&(currentModel().revision!==j.modelTarget?.revision||!executor.compatible(j.threadId,currentModel())))modelGuard='默认模型变化，重新分配';const activity=sdkActivities.get(activityKey({id:j.threadId,cwd:j.path}));if(activity&&activity!==supersededActivity&&(!steeringCurrentThread(j)||(activity.status?.type??activity.status)==='waitingForApproval'))modelGuard='当前对话状态已变化，等待原对话空闲';}catch(error){modelGuard=error.message;}
+        let modelGuard='';try{if(usesRoutingModel(j)&&(currentModel().revision!==j.modelTarget?.revision||!executor.compatible(j.threadId,currentModel())))modelGuard='默认模型变化，重新分配';const activity=sdkActivities.get(activityKey({id:j.threadId,cwd:executionPath(j)}));if(activity&&activity!==supersededActivity&&(!steeringCurrentThread(j)||(activity.status?.type??activity.status)==='waitingForApproval'))modelGuard='当前对话状态已变化，等待原对话空闲';}catch(error){modelGuard=error.message;}
         if(modelGuard){
           await command({operation:'recordJob',expected:[{entity:'jobs',id:j.id,revision:intent.revision}],payload:{id:j.id,patch:{status:'queued',sentAt:null,correlationToken:null,baseline:null,message:modelGuard+'；尚未调用发送'},allowed:['sending']}});continue;
         }
@@ -933,11 +967,26 @@ const sidecars=new BoardSidecars({getState:()=>state,getCatalog:()=>catalog,muta
 const capture=new ConversationCapture({getState:()=>state,getCatalog:()=>catalog,mutate,read:readPage});
 function allocationGate(){return closing||restarting||maintenanceWaiting(state)?'MAINTENANCE_WAIT':syncRunning?'SYNC_WAIT':dispatching?'EXECUTION_WAIT':directSync.fault||repository.inspect().fault?'STORAGE_FAULT':'';}
 function allocationBlocked(){const code=allocationGate(),projects=[...new Set(state.automation.plans.filter(p=>['active','paused'].includes(p.status)&&p.nodes.some(n=>!n.jobId&&!n.skipped)).map(p=>p.projectId))];diagnostics.gate(code,projects);return !!code;}
-const executor=new AutoExecutor({now:refreshNow,getState:()=>executionState(),getCatalog:()=>activityCatalog(),assertCatalog:()=>catalogHealth.assertFresh(),mutate,refresh:(input={})=>refresh({automatic:input.automatic??true,force:input.force??false,threadId:input.threadId}),read,create:args=>{catalogHealth.assertFresh();return bridge.call('create_thread',args);},initialDispatch:args=>initialDispatcher.start(args),models:modelRegistry.models,getDefaultModel,modelView,label:(threadId,purpose)=>ensureThreadNaming(threadId,purpose,true),blocked:allocationBlocked,reserve:task=>reserveSyncedTask(task,true),validateAttachments:(task,project)=>{const reason=workspaceReason(state,project);if(reason)throw Object.assign(Error(reason),{needsInput:true,recoveryAction:'settings'});try{attachmentPrompt(root,task.attachments??[]);}catch(error){throw Object.assign(error,{needsInput:true,recoveryAction:'edit'});}}});
-const initialDispatcher=new InitialDispatcher({getState:()=>executionState(),getCatalog:()=>activityCatalog(),read,mutate,assertCatalog:()=>catalogHealth.assertFresh(),create:args=>bridge.call('create_thread',args),refresh:input=>refresh({automatic:true,...input}),currentModel:()=>executor.currentModel(),hasModelEvidence:id=>executor.hasModelEvidence(id),compatible:(id,target)=>executor.compatible(id,target),reserve:task=>reserveSyncedTask(task,true),blocked:()=>closing||restarting||directSync.fault||maintenanceWaiting(state)||repository.inspect().fault,
+const describeExecutionThread=thread=>({...thread,...threadModelView(thread,threadModelIndex([thread.id]).entries[thread.id],modelRegistry.models)});
+const projectExecution=new ProjectExecution({describeThread:describeExecutionThread,state:()=>executionState(),catalog:()=>activityCatalog(),mutate,reader:sessionReader,refresh,
+  read:async(id,cwd)=>{const known=await lookupQueueThread(bridge,id);if(known?.id===id&&normalize(known.cwd)===normalize(cwd))return known;return (await readLocal(id,undefined,1,{composerBaseline:true})).thread;},
+  verifyBootstrap:async(id,token)=>{const response=await readLocal(id,undefined,3,{receiptOnly:true});return (response.turns??[]).some(turn=>(turn.items??[]).some(item=>item.type==='userMessage'&&JSON.stringify(item).includes(token)));},
+  create:args=>bridge.call('create_thread',args),blocked:allocationBlocked});
+const executor=new AutoExecutor({projectExecution,listProjectThreads,serialModel:describeExecutionThread,now:refreshNow,getState:()=>executionState(),getCatalog:()=>activityCatalog(),assertCatalog:()=>catalogHealth.assertFresh(),mutate,refresh:(input={})=>refresh({automatic:input.automatic??true,force:input.force??false,threadId:input.threadId}),read,create:args=>{catalogHealth.assertFresh();return bridge.call('create_thread',args);},initialDispatch:args=>initialDispatcher.start(args),models:modelRegistry.models,getDefaultModel,modelView,label:(threadId,purpose)=>ensureThreadNaming(threadId,purpose,true),blocked:allocationBlocked,reserve:task=>reserveSyncedTask(task,true),validateAttachments:(task,project)=>{const reason=workspaceReason(state,project);if(reason)throw Object.assign(Error(reason),{needsInput:true,recoveryAction:'settings'});try{attachmentPrompt(root,task.attachments??[]);}catch(error){throw Object.assign(error,{needsInput:true,recoveryAction:'edit'});}}});
+const initialDispatcher=new InitialDispatcher({
+  inspectWorktree:options.inspectWorktree,
+  findWorktreeThread:async(route)=>{
+    const receipt=route.initialDispatch.receipt;
+    const response=await bridge.call('list_threads',{mode:'history',source:'codex',hostId:'local',limit:50},{attempts:1,timeoutMs:4500});
+    const matches=(response.threads??[]).filter(thread=>thread.hostId==='local'&&thread.kind==='codex'&&
+      (thread.id===receipt?.clientThreadId||thread.title===route.title)&&
+      (options.inspectWorktree??isProjectWorktree)(route.path,thread.cwd));
+    return matches.find(thread=>thread.id===receipt?.clientThreadId)?.id??(matches.length===1?matches[0].id:undefined);
+  },
+  getState:()=>executionState(),getCatalog:()=>activityCatalog(),read,mutate,assertCatalog:()=>catalogHealth.assertFresh(),create:args=>bridge.call('create_thread',args),refresh:input=>refresh({automatic:true,...input}),currentModel:()=>executor.currentModel(),hasModelEvidence:id=>executor.hasModelEvidence(id),compatible:(id,target)=>executor.compatible(id,target),reserve:task=>reserveSyncedTask(task,true),blocked:()=>closing||restarting||directSync.fault||maintenanceWaiting(state)||repository.inspect().fault,
   verifyProject:async project=>{const current=catalog.projects.find(p=>p.projectId===project.projectId);if(normalize(current?.path)!==normalize(project.path)||normalize(current?.sourcePath)!==normalize(project.sourcePath))throw Object.assign(Error('会话或源码关联已变化，未创建执行'),{notApplied:true});await verifySourceBinding(current,state.workspace.mappings[project.projectId],{inspect:options.inspectSourceRepository});},
-  validateAllocation:(task,plan,own)=>{const syncReason=directSync.activeReason(sourceAwareJob(state,task));if(syncReason)throw Object.assign(Error(syncReason),{notApplied:true});const reason=executor.allocationReason(task,plan,own);if(reason)throw Object.assign(Error(reason),{notApplied:true});if((task.dependsOn??[]).some(id=>!dependencySatisfied(state.tasks.find(t=>t.id===id),state.jobs,plan.gate)))throw Object.assign(Error('前置任务状态已变化，未创建执行'),{notApplied:true});},
-  buildPrompt:(task,job,plan)=>{const previous=task.pendingContinuation||job?.continuedFromJobId||job?.reviewedJobId,body=job?.basePrompt??task.description??task.title,feedback=job?.feedbackText??task.reviewNote??'';return developmentPrompt({prompt:previous?body+(feedback?'\n\n本次反馈：\n'+feedback:''):job?.prompt??body,allowParallel:job?.allowParallel??(plan.maxConcurrent!==1&&task.execution?.parallel!==false),writePaths:task.execution?.writePaths,sectionSnapshot:job?.sectionSnapshot??state.taskSections.find(s=>s.id===task.sectionId&&s.projectId===task.projectId)})+sourceContext(catalog.projects.find(p=>p.projectId===task.projectId))+attachmentPrompt(root,task.attachments??[]);}});
+  validateAllocation:(task,plan,own)=>{const syncReason=directSync.activeReason(sourceAwareJob(state,task));if(syncReason)throw Object.assign(Error(syncReason),{notApplied:true});const reason=executor.allocationReason(task,plan,own);if(reason)throw Object.assign(Error(reason),{notApplied:true});if(!plan.queueLanes&&(task.dependsOn??[]).some(id=>!dependencySatisfied(state.tasks.find(t=>t.id===id),state.jobs,plan.gate)))throw Object.assign(Error('前置任务状态已变化，未创建执行'),{notApplied:true});},
+  buildPrompt:(task,job,plan,{worktree=false}={})=>{const previous=task.pendingContinuation||job?.continuedFromJobId||job?.reviewedJobId,body=job?.basePrompt??task.description??task.title,feedback=job?.feedbackText??task.reviewNote??'';return developmentPrompt({prompt:previous?body+(feedback?'\n\n本次反馈：\n'+feedback:''):job?.prompt??body,allowParallel:job?.allowParallel??(plan.queueLanes?plan.nodes.find(node=>node.taskId===task.id)?.executionLane==='parallel':plan.maxConcurrent!==1&&task.execution?.parallel!==false),writePaths:task.execution?.writePaths,sectionSnapshot:job?.sectionSnapshot??state.taskSections.find(s=>s.id===task.sectionId&&s.projectId===task.projectId)})+(worktree?'\n\n本任务在独立 Git 工作树中执行。将当前工作树作为唯一源码工作目录，所有源码改动留在本工作树内。':sourceContext(catalog.projects.find(p=>p.projectId===task.projectId)))+attachmentPrompt(root,task.attachments??[]);}});
 const handoffs=new HandoffCoordinator({now:refreshNow,getState:()=>state,getCatalog:()=>catalog,read,mutate,
   blocked:()=>closing||restarting||syncRunning||dispatching||directSync.fault||maintenanceWaiting(state)||repository.inspect().fault,
   activeCount:()=>managedQueue?0:executionSlotCount(dispatchQueueJobs(executionState()).filter(j=>['sending','submitted','running','uncertain'].includes(j.status))),
@@ -950,11 +999,12 @@ const handoffs=new HandoffCoordinator({now:refreshNow,getState:()=>state,getCata
 function restartBusy(allowedRequests=0){return !!releaseStaging||!!releaseScheduler?.pending||!!reconcilingExecutions||!!automaticSourceBinding.pending||executionReads.size>0||executionInspections.size>0||directMessages.active.size>0||!!composer.active||directSync.active.size>0||directSync.jobs().some(j=>j.status!=='queued')||pendingInitialDispatches(state).length>0||repository.inspect().queued>0||activeRequests>allowedRequests||syncRunning||dispatching||ticking||refreshing||metadataRefreshing||connecting||sidecars.running||Object.values(state.threadRequests??{}).some(r=>r.status==='creating');}
 function hasUnresolvedUpgradeWork(value){
   return !!directMessages.fault||Array.from(directMessages.records.values()).some(receipt=>['sending','uncertain'].includes(receipt.status))
-    ||value.jobs.some(job=>job.awaitingUser||job.status==='uncertain')
+    ||value.jobs.some(job=>job.status==='uncertain')
     ||pendingInitialDispatches(value).length>0||value.tasks.some(task=>task.initialDispatch||handoffPending(task))
-    ||Object.values(value.threadRequests??{}).some(request=>['creating','pending','uncertain'].includes(request.status));
+    ||Object.values(value.threadRequests??{}).some(request=>['creating','pending','uncertain'].includes(request.status))
+    ||executionPools(value).some(pool=>pool.lanes.some(l=>l.rotation?.phase==='creating'));
 }
-function productUpdateBlocked(value){return hasUnresolvedUpgradeWork(value)||value.jobs.some(job=>['queued','sending','submitted','running'].includes(job.status))||value.automation.plans.some(plan=>plan.status==='active')||value.sync.autoEnabled===true;}
+function productUpdateBlocked(value){return hasUnresolvedUpgradeWork(value)||value.jobs.some(job=>['sending','submitted','running'].includes(job.status));}
 function requestServiceRestart(){
   setTimeout(()=>{Promise.resolve().then(()=>options.requestRestart()).catch(async error=>{
     restarting=false;await mutate(draft=>{draft.maintenance={status:'failed',error:'重启失败：'+error.message};});
@@ -985,7 +1035,7 @@ async function maintenanceTick(){
       if(!saved?.envelope||createHash('sha256').update(JSON.stringify(saved.envelope)).digest('hex')!==stageProof)throw Error('可用更新已变化，请重新检查和下载');
       if(closing||!sameRequest(state)||restartBusy()||productUpdateBlocked(state))return;
       const backupRoot=configuredBackupRoot(root);if(!backupRoot)throw Error('请先配置本机备份目录');
-      restarting=true;consumed=await mutate(draft=>{if(!sameRequest(draft)||productUpdateBlocked(draft))return false;delete draft.maintenance;return true;});
+      restarting=true;consumed=await mutate(draft=>{if(!sameRequest(draft)||productUpdateBlocked(draft))return false;armMaintenance(draft);return true;});
       if(!consumed){restarting=false;return;}
       fs.mkdirSync(validateBackupRoot(root,backupRoot),{recursive:true});
       const backupPath=path.join(backupRoot,localBackupStamp()+'_升级备份_'+randomUUID().slice(0,8));
@@ -1074,13 +1124,16 @@ async function handleRequest(req,res){
           const control=url.searchParams.get('scope')==='control'&&projectId===state.workspace.controllerProjectId,logicalId=state.workspace.mappings[projectId]?.logicalId;
           const conflicts=control?state.sync.conflicts:state.sync.conflicts.filter(c=>logicalId&&[c.local?.logicalId,c.remote?.logicalId,c.base?.logicalId].includes(logicalId));
           const propertyUsage=Object.fromEntries(propertyGroups(state,projectId).map(g=>[g.id,state.tasks.filter(t=>own(t)&&attributesOf(t).some(a=>a.groupId===g.id)).length]));
-          queries.update(state,catalog.projects);return conditionalJSON(req,res,{...queries.query('plan-context',url.searchParams),propertyUsage,taskSections:state.taskSections.filter(own),taskGroups:projectTaskGroups(state,projectId),...(control?{projectBoard:projectBoardView(state,catalog.projects)}:{}),planIntakes:planIntakeView(state).filter(own),versionIntakes:versionIntakeView(state).filter(own),automation:{plans:automation.plans.filter(own),routes:automation.routes.filter(own)},capture:{events:capture.events.filter(own)},sync:{conflicts,...boardSyncView(projectId)}});
+          queries.update(state,catalog.projects);return conditionalJSON(req,res,{...queries.query('plan-context',url.searchParams),executionActivity:{parallelActive:parallelSlots(state,projectId)},propertyUsage,taskSections:state.taskSections.filter(own),taskGroups:projectTaskGroups(state,projectId),...(control?{projectBoard:projectBoardView(state,catalog.projects)}:{}),planIntakes:planIntakeView(state).filter(own),versionIntakes:versionIntakeView(state).filter(own),automation:{plans:automation.plans.filter(own),routes:automation.routes.filter(own)},capture:{events:capture.events.filter(own)},sync:{conflicts,...boardSyncView(projectId)}});
         }
-        queries.update(state,catalog.projects);return conditionalJSON(req,res,queries.query(kind,url.searchParams));
+        queries.update(state,catalog.projects);
+        const view=queries.query(kind,url.searchParams);
+        const review=kind==='tasks'&&url.searchParams.get('lane')==='running'&&catalog.projects.some(p=>p.projectId===projectId);
+        return conditionalJSON(req,res,review?parallelReview.apply(state,projectId,view):view);
       }catch(error){return json(res,error.status??400,{error:error.message});}
     }
     if(url.pathname==='/api/service/health'&&req.method==='GET')return json(res,200,{instanceId,...localDevelopment?{localDevelopment}:{},productVersion:releaseConfig?.version??null,...(launchId?{launchId}:{})});
-    if(url.pathname==='/api/state'&&req.method==='GET')return json(res,200,{...publicCatalog(),bindings:state.bindings,jobs:state.jobs,tasks:state.tasks.map(presentTask),taskSections:state.taskSections,taskGroups:Object.values(state.workspace.taskGroups??{}).flat(),planIntakes:planIntakeView(state),versionRecords:state.versionRecords.filter(v=>!v.deletedAt),versionIntakes:versionIntakeView(state),propertyGroups:state.propertyGroups??{},capture:captureSnapshot(state),automation:automationSnapshot(state),legacyJobs:state.jobs.filter(j=>!j.taskId),boards:sidecars.snapshot(),workspace:workspaceView(state,catalog.projects),projectTransfers:projectTransferView(),sync:{config:state.sync.config,conflicts:state.sync.conflicts,lastSync:state.sync.lastSync,error:state.sync.error,running:syncRunning,automatic:autoSync.snapshot(),inbox:state.sync.base.filter(r=>!r.deleted&&!Object.values(state.workspace.mappings).some(m=>m.logicalId===r.logicalId))},workflowChecks:state.workflowChecks??{},caller:state.caller,token,connectionError,lastSync,service:{instanceId,startedAt,restarting,backupConfigSupported:true,...productCapabilities(),nativeMcpSupported:true,nativeBootstrapSupported:true,executionRecoverySupported:true,automaticRecoverySupported:true,scopedActivityRecoverySupported:true,automaticUncertainReleaseSupported:true,safeReadRecoverySupported:true,versionDeleteSupported:true,manualTaskAcceptanceSupported:true,manualPausedExecutionSupported:true,boundedThreadReadSupported:true,diagnosticsSupported:true,desktopContextSupported:true,desktopContextFastCheckSupported:true,desktopContextThreadLookupSupported:true,desktopContextDiagnostics:desktopContext.diagnostics(),connectionDiagnostics:bridge.diagnostics?.()??null,catalogHealthSupported:true,catalogRecoverySupported:true,backgroundChecksSupported:true,catalogHealth:catalogHealth.snapshot(),storage:repository.inspect(),restartSupported:typeof options.requestRestart==='function',maintenanceSupported:true,executionScopesSupported:true,intelligentDispatchSupported:true,asyncStorageSupported:true,projectSyncSupported:true,directProjectSyncSupported:true,nativeProjectSyncSupported:true,projectTransferSupported:true,workflowTasksSupported:true,taskHandoffSupported:true,projectSyncSending:directSync.snapshot(),modelRoutingSupported:true,modelSeriesRoutingSupported:true,cleanDispatchSupported:true,taskContentSupported:true,composerSupported:true,currentThreadSendSupported:true,directThreadMessageSupported:true,nativeComposerSendSupported:true,composerReceiptLookupSupported:true,projectReferencesSupported:true,projectReferenceTagManagementSupported:true,projectReferenceGroupsSupported:true,projectBoardSyncSupported:true,taskGroupsSupported:true,projectBoardSupported:true,currentThreadModesSupported:true,taskRoundsSupported:true,reviewRecoverySupported:true,taskAcceptanceSupported:true,sourceBindingSupported:true,maintenance:maintenanceView(),impact:maintenanceImpact(state,catalog.projects),activeRequests}});
+    if(url.pathname==='/api/state'&&req.method==='GET')return json(res,200,{...publicCatalog(),bindings:state.bindings,jobs:state.jobs,tasks:state.tasks.map(presentTask),taskSections:state.taskSections,taskGroups:Object.values(state.workspace.taskGroups??{}).flat(),planIntakes:planIntakeView(state),versionRecords:state.versionRecords.filter(v=>!v.deletedAt),versionIntakes:versionIntakeView(state),propertyGroups:state.propertyGroups??{},capture:captureSnapshot(state),automation:automationSnapshot(state),legacyJobs:state.jobs.filter(j=>!j.taskId),boards:sidecars.snapshot(),workspace:workspaceView(state,catalog.projects),projectTransfers:projectTransferView(),sync:{config:state.sync.config,conflicts:state.sync.conflicts,lastSync:state.sync.lastSync,error:state.sync.error,running:syncRunning,automatic:autoSync.snapshot(),inbox:state.sync.base.filter(r=>!r.deleted&&!Object.values(state.workspace.mappings).some(m=>m.logicalId===r.logicalId))},workflowChecks:state.workflowChecks??{},caller:state.caller,token,connectionError,lastSync,service:{instanceId,startedAt,restarting,backupConfigSupported:true,...productCapabilities(),nativeMcpSupported:true,nativeBootstrapSupported:true,executionRecoverySupported:true,automaticRecoverySupported:true,scopedActivityRecoverySupported:true,automaticUncertainReleaseSupported:true,safeReadRecoverySupported:true,versionDeleteSupported:true,manualTaskAcceptanceSupported:true,manualPausedExecutionSupported:true,boundedThreadReadSupported:true,diagnosticsSupported:true,desktopContextSupported:true,desktopContextFastCheckSupported:true,desktopContextThreadLookupSupported:true,desktopContextDiagnostics:desktopContext.diagnostics(),connectionDiagnostics:bridge.diagnostics?.()??null,catalogHealthSupported:true,catalogRecoverySupported:true,backgroundChecksSupported:true,catalogHealth:catalogHealth.snapshot(),storage:repository.inspect(),restartSupported:typeof options.requestRestart==='function',maintenanceSupported:true,executionScopesSupported:true,projectExecutionSupported:true,executionLanesSupported:true,intelligentDispatchSupported:true,asyncStorageSupported:true,projectSyncSupported:true,directProjectSyncSupported:true,nativeProjectSyncSupported:true,projectTransferSupported:true,workflowTasksSupported:true,taskHandoffSupported:true,projectSyncSending:directSync.snapshot(),modelRoutingSupported:true,modelSeriesRoutingSupported:true,cleanDispatchSupported:true,taskContentSupported:true,composerSupported:true,currentThreadSendSupported:true,directThreadMessageSupported:true,nativeComposerSendSupported:true,composerReceiptLookupSupported:true,projectReferencesSupported:true,projectReferenceTagManagementSupported:true,projectReferenceGroupsSupported:true,projectBoardSyncSupported:true,taskGroupsSupported:true,projectBoardSupported:true,currentThreadModesSupported:true,taskRoundsSupported:true,reviewRecoverySupported:true,taskAcceptanceSupported:true,sourceBindingSupported:true,maintenance:maintenanceView(),impact:maintenanceImpact(state,catalog.projects),activeRequests}});
     if(url.pathname.startsWith('/api/')){
       if(req.method!=='POST'||req.headers['x-panel-token']!==token)return json(res,403,{error:'请求验证失败，请刷新面板'});
       if(restarting)return json(res,503,{error:'面板正在重启，请等待重连'});
@@ -1110,6 +1163,14 @@ async function handleRequest(req,res){
       }
       const scope=actionScope(url.pathname.slice('/api/'.length));
       const pageUrl=req.headers['x-panel-page'];
+      const serialContextId=(()=>{
+        if(b.queueLanes!==true||!['/api/tasks/execute','/api/automation/start'].includes(url.pathname))return;
+        if(nativeSession?.mode==='thread')return nativeSession.threadId;
+        try{
+          const page=new URL(contextPage(pageUrl,origin)),id=page.searchParams.get('threadId');
+          if(page.searchParams.get('projectId')===b.projectId&&/^[-a-zA-Z0-9]{1,100}$/.test(id??''))return id;
+        }catch{}
+      })();
       if(!nativeSession&&pageUrl&&scope==='board'){
         let pageProject;
         try{pageProject=new URL(contextPage(pageUrl,origin)).searchParams.get('projectId');}catch{}
@@ -1144,7 +1205,7 @@ async function handleRequest(req,res){
         const parent=safeLocalPath(path.dirname(destination),{directory:true});
         if(fs.existsSync(path.join(parent,path.basename(destination))))throw Error('请选择一个尚不存在的新数据目录');
         installedBackupRoot(options.installRoot,destination,configuredBackupRoot(root));
-        if(productUpdateBlocked(state)||maintenanceWaiting(state)||restartBusy(1))throw Error('请等当前任务和同步结束，并暂停自动同步后再搬迁数据');
+        if(productUpdateBlocked(state)||state.jobs.some(j=>j.status==='queued')||state.automation.plans.some(p=>p.status==='active')||state.sync.autoEnabled===true||maintenanceWaiting(state)||restartBusy(1))throw Error('请等当前任务和同步结束，并暂停自动同步后再搬迁数据');
         restarting=true;
         res.once('finish',()=>{void options.requestRelocation(destination).catch(error=>{restarting=false;console.error(error.message);});});
         return json(res,200,{ok:true,changed:true});
@@ -1262,10 +1323,29 @@ async function handleRequest(req,res){
       if(url.pathname==='/api/attachments/upload'){
         const file=saveAttachment(root,b,catalog.projects);await mutate(draft=>{draft.attachments[file.id]=file;});return json(res,200,{ok:true,file});
       }
+      if(url.pathname==='/api/automation/execution-strategy'){
+        const project=catalog.projects.find(p=>p.projectId===b.projectId&&p.hostId==='local');
+        if(!project)throw Error('请选择有效的本机项目');
+        const strategy=await mutate(draft=>saveExecutionStrategy(draft,project,b),'executionStrategy');
+        void tick({accepted:true});return json(res,200,{ok:true,strategy});
+      }
+      if(url.pathname==='/api/automation/execution-pool'){
+        const project=catalog.projects.find(p=>p.projectId===b.projectId),reason=workspaceReason(state,project);
+        if(reason)throw Error(reason);
+        await projectExecution.configure(b,defaultModelView());void tick();return json(res,200,{ok:true});
+      }
+      if(url.pathname==='/api/automation/preview'){
+        if(!catalog.projects.some(p=>p.projectId===b.projectId&&p.hostId==='local'))throw Error('请先打开有效的本机项目');
+        return json(res,200,{ok:true,...previewProjectBatch(state,b)});
+      }
       if(url.pathname==='/api/automation/start'){
         if(syncRunning)throw Error('待办同步中，请稍后启动自动执行');
         const reason=workspaceReason(state,catalog.projects.find(p=>p.projectId===b.projectId));if(reason)throw Error(reason);
-        const result=await command({operation:'startPlan',payload:{input:{...b,manualAcceptance:false}}});void tick();return json(res,200,{ok:true,...result});
+        const result=await command({operation:'startPlan',payload:{input:{...b,manualAcceptance:false,projectExecution:b.projectExecution===true,serialContextId}}});void tick();return json(res,200,{ok:true,...result});
+      }
+      if(url.pathname==='/api/automation/move-task'){
+        if(!catalog.projects.some(p=>p.projectId===b.projectId&&p.hostId==='local'))throw Error('请先打开有效的本机项目');
+        const result=await command({operation:'moveExecutionTask',payload:{input:b}});void tick();return json(res,200,{ok:true,...result});
       }
       if(url.pathname==='/api/automation/control'){if(b.action==='confirm-initial'){if(b.confirmed!==true)throw Error('请明确选择已创建的原对话');const route=Object.values(state.automation.routes).find(r=>r.initialDispatch?.planId===b.id&&r.initialDispatch.taskId===b.taskId);if(!route)throw Error('没有对应的待核对提交');await initialDispatcher.confirm(route.key,b.threadId);return json(res,200,{ok:true});}const result=await command({operation:'controlPlan',payload:{input:b}});if(b.action==='resume')void tick();return json(res,200,{ok:true,...result});}
       if(url.pathname==='/api/sections/route')return json(res,200,{ok:true,route:await executor.bindSection(b)});
@@ -1578,7 +1658,15 @@ async function handleRequest(req,res){
           const reason=workspaceReason(state,project);if(reason)throw Error(reason);
           if(task.archivedAt)throw Error('此待办已移出或被其他电脑领取，请同步核对');
           attachmentPrompt(root,task.attachments??[]);
-          const input={id:task.id,threadId:b.threadId,requestId:b.requestId},policy={routed:true,deliveryKind:CURRENT_THREAD_DELIVERY,deferDependencies:true,gate:'completed',...(b.currentThreadMode!==undefined?{currentThreadMode:b.currentThreadMode}:{desiredModel:currentModel()})};
+          if(b.currentThreadMode==='queue'){
+             const target=activityCatalog().threads.find(t=>t.id===b.threadId&&t.kind==='codex'&&t.hostId==='local'&&normalize(t.cwd)===normalize(project.path));
+             if(!target)throw Error('无法确认当前聊天归属');
+             if(task.pendingContinuation&&task.pendingContinuation.threadId!==target.id)throw Error('请在本卡原聊天继续');
+             committing=true;
+             const result=await command({operation:'startPlan',payload:{manualAcceptance:true,input:{id:task.id,requestId:b.requestId,expectedRevision:instructionHash(task),projectExecution:true,targetThreadId:target.id}}});
+             void tick({accepted:true});return json(res,200,{ok:true,scheduled:true,...result});
+           }
+           const input={id:task.id,threadId:b.threadId,requestId:b.requestId},policy={routed:true,deliveryKind:CURRENT_THREAD_DELIVERY,deferDependencies:true,gate:'completed',...(b.currentThreadMode!==undefined?{currentThreadMode:b.currentThreadMode}:{desiredModel:currentModel()})};
           const preview=executeTask(structuredClone(state),input,catalog,policy);
           const nativeReason=!preview.duplicate&&nativeSubmitConflict(preview.job);if(nativeReason)throw Error(nativeReason);
           committing=true;if(!preview.duplicate)await reserveSyncedTask(task);
@@ -1587,7 +1675,7 @@ async function handleRequest(req,res){
         }catch(error){return json(res,400,{error:error.message,notApplied:!committing,notSent:!committing});}
       }
       if(url.pathname==='/api/tasks/execute'){
-        if(b.accept===true){const result=await command({operation:'startPlan',payload:{manualAcceptance:true,input:{id:b.id,requestId:b.requestId,pausedPlanId:b.pausedPlanId,retryPreparation:b.retryPreparation===true,expectedRevision:b.expectedRevision}}});void tick({accepted:true});return json(res,200,{ok:true,accepted:true,scheduled:true,...result});}
+        if(b.accept===true){const result=await command({operation:'startPlan',payload:{manualAcceptance:true,input:{id:b.id,requestId:b.requestId,pausedPlanId:b.pausedPlanId,retryPreparation:b.retryPreparation===true,expectedRevision:b.expectedRevision,projectExecution:b.projectExecution===true,queueLanes:b.queueLanes===true,serialContextId}}});void tick({accepted:true});return json(res,200,{ok:true,accepted:true,scheduled:true,...result});}
         const task=repository.getTask(b.id)?.value,project=catalog.projects.find(p=>p.projectId===task?.projectId),reason=workspaceReason(state,project);if(reason)throw new Error(reason);
         if(task)attachmentPrompt(root,task.attachments??[]);
         if(task?.archivedAt)throw new Error('此待办已移出或被其他电脑领取，请同步核对');
@@ -1718,7 +1806,7 @@ async function handleRequest(req,res){
       if(url.pathname==='/api/open'){if(!catalog.threads.some(t=>t.id===b.threadId))throw new Error('任务不存在');await bridge.call('navigate_to_codex_page',{threadId:b.threadId});return json(res,200,{ok:true});}
       return json(res,404,{error:'接口不存在'});
     }
-    const files={'/project-board.js':'project-board.js','/task-groups.js':'task-groups.js','/project-references.js':'project-references.js','/execution-recovery.js':'execution-recovery.js','/diagnostics.js':'diagnostics.js','/plugin-host.js':'plugin-host.js','/handoff-ui.js':'handoff-ui.js','/workflow-prompts.js':'workflow-prompts.js','/project-context.js':'project-context.js','/':'index.html','/result-verification.js':'result-verification.js','/rounds.js':'rounds.js','/read-client.js':'read-client.js','/task-organization.js':'task-organization.js','/plan-ui.js':'plan-ui.js','/version-assistant.js':'version-assistant.js','/versions.js':'versions.js','/automation-ui.js':'automation-ui.js','/lineage.js':'lineage.js','/properties.js':'properties.js','/app.js':'app.js','/hub.js':'hub.js','/workflow-init.js':'workflow-init.js','/style.css':'style.css','/support-alipay.jpg':'support-alipay.jpg'};
+    const files={'/project-board.js':'project-board.js','/task-groups.js':'task-groups.js','/project-references.js':'project-references.js','/execution-recovery.js':'execution-recovery.js','/diagnostics.js':'diagnostics.js','/plugin-host.js':'plugin-host.js','/handoff-ui.js':'handoff-ui.js','/workflow-prompts.js':'workflow-prompts.js','/project-context.js':'project-context.js','/':'index.html','/result-verification.js':'result-verification.js','/rounds.js':'rounds.js','/read-client.js':'read-client.js','/task-organization.js':'task-organization.js','/plan-ui.js':'plan-ui.js','/version-assistant.js':'version-assistant.js','/versions.js':'versions.js','/automation-ui.js':'automation-ui.js','/execution-lane-ui.js':'execution-lane-ui.js','/lineage.js':'lineage.js','/properties.js':'properties.js','/app.js':'app.js','/hub.js':'hub.js','/workflow-init.js':'workflow-init.js','/style.css':'style.css','/support-alipay.jpg':'support-alipay.jpg'};
     if(req.method!=='GET'||!files[url.pathname])return json(res,404,{error:'页面不存在'});
     res.writeHead(200,{'Content-Type':url.pathname.endsWith('.js')?'text/javascript; charset=utf-8':url.pathname.endsWith('.css')?'text/css; charset=utf-8':url.pathname==='/support-alipay.jpg'?'image/jpeg':'text/html; charset=utf-8','Cache-Control':'no-store','Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",'X-Content-Type-Options':'nosniff'});res.end(fs.readFileSync(path.join(programRoot,'public',files[url.pathname])));
   }catch(e){res.diagnosticError=e;json(res,e.status??400,{error:e.message,...(e.code?{code:e.code}:{}),...(e.notApplied===true?{notApplied:true}:{}),...(e.code==='CATALOG_UNVERIFIED'?{notApplied:e.notApplied===true,catalogHealth:catalogHealth.snapshot()}: {})});}
@@ -1753,7 +1841,7 @@ async function confirmStartup(){
 }
 function close(){
   if(closePromise)return closePromise;
-  closing=true;for(const timer of timers)clearInterval(timer);
+  closing=true;parallelReview.close();for(const timer of timers)clearInterval(timer);
   closePromise=(async()=>{
     // A browser may leave an HTTP connection open after the listener closes.
     // Bound that wait, then drain the handlers and storage writers below.

@@ -32,7 +32,8 @@ export function dispatchQueueJobs(state){
   const pending=pendingInitialDispatches(state),ids=new Set(pending.map(r=>r.initialDispatch.jobId));
   return [...state.jobs.filter(j=>!ids.has(j.id)),...pending.map(r=>{
     const d=r.initialDispatch,task=state.tasks?.find(t=>t.id===d.taskId),plan=state.automation?.plans.find(p=>p.id===d.planId);
-    return {id:d.jobId,taskId:d.taskId,projectId:r.projectId,path:r.path,threadId:r.threadId??'pending-'+d.jobId,status:d.phase==='creating'?'sending':'uncertain',autoPlanId:d.planId,allowParallel:!d.handoffId&&!!task&&plan?.maxConcurrent!==1&&task.execution?.parallel!==false,writePaths:task?.execution?.writePaths,workUnit:r.baseKey??r.key};
+    const executionLane=plan?.queueLanes?plan.nodes.find(n=>n.taskId===d.taskId)?.executionLane:undefined;
+    return {id:d.jobId,taskId:d.taskId,projectId:r.projectId,path:r.path,threadId:r.threadId??'pending-'+d.jobId,status:['creating','worktree-pending'].includes(d.phase)?'sending':'uncertain',autoPlanId:d.planId,executionLane,allowParallel:executionLane?executionLane==='parallel':!d.handoffId&&!!task&&plan?.maxConcurrent!==1&&task.execution?.parallel!==false,writePaths:task?.execution?.writePaths,resourceKey:task?.execution?.resourceKey,isolatedWorktree:r.environment==='worktree',workUnit:r.baseKey??r.key};
   })];
 }
 export function ownsDispatchedSource(state,source){

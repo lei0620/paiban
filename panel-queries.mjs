@@ -9,8 +9,8 @@ const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('bas
 const normalize=value=>String(value??'').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
 const pick=(value,keys)=>Object.fromEntries(keys.filter(key=>value[key]!==undefined).map(key=>[key,value[key]]));
 const fail=(status,message)=>{throw Object.assign(Error(message),{status});};
-const taskFields='id projectId title shortId status tag typeName priority attributes createdAt updatedAt completedAt archivedAt sectionId boardGroupId parentId dependsOn pendingDependencies pendingParentId workflowStage historyOnly sourceKind sourceIds execution syncReserved currentJobId lastJobStatus delivery autoProperties pendingContinuation initialDispatch createRequestId boardSyncReplica boardSyncPrivateDescription'.split(' ');
-const jobFields='id taskId projectId status createdAt finishedAt title threadId turnId origin deliveryKind message error modelKey modelLabel modelActual modelMismatch roundId continuedFromJobId inputKind awaitingUser modelTarget modelProvider modelRouted routeMessage'.split(' ');
+const taskFields='id projectId title shortId status tag typeName priority attributes createdAt updatedAt completedAt archivedAt sectionId boardGroupId parentId dependsOn pendingDependencies pendingParentId workflowStage historyOnly sourceKind sourceIds execution syncReserved syncReservationConfirmed currentJobId lastJobStatus delivery autoProperties pendingContinuation initialDispatch createRequestId boardSyncReplica boardSyncPrivateDescription'.split(' ');
+const jobFields='id taskId projectId status createdAt finishedAt title threadId turnId origin deliveryKind message error modelKey modelLabel modelActual modelMismatch roundId continuedFromJobId inputKind awaitingUser modelTarget modelProvider modelRouted routeMessage workspacePath poolLane retainThread executionLane'.split(' ');
 const taskSummary=t=>({...pick(t,taskFields),executionRevision:instructionHash(t),description:presentTask({...t,history:undefined}).description?.slice(0,300)??'',_partial:true});
 const jobSummary=j=>({...pick(j,jobFields),_partial:true});
 const jobDetail=j=>({...pick(j,[...jobFields,'prompt','result','finalResult','attachments']),...(j.routedPrompt!==undefined?{prompt:j.routedPrompt}:{})});
@@ -26,15 +26,19 @@ export class PanelQueries{
     if(this.#state===state&&this.#catalog===catalog)return;this.#state=state;this.#catalog=catalog;this.#cache.clear();this.#jobProjects=new Map();
     this.#projects=new Map();this.#tasks=new Map();this.#jobs=new Map();
     const paths=new Map([...Object.entries(state.workspace?.mappings??{}).map(([id,p])=>[normalize(p.path),id]),...(catalog??[]).map(p=>[normalize(p.path),p.projectId])].filter(([p])=>p));
-    const project=id=>{if(!this.#projects.has(id))this.#projects.set(id,{tasks:[],jobs:[],versions:[],scheduled:new Set(),bySection:new Map(),children:new Map(),dependents:new Map()});return this.#projects.get(id);};
-    for(const p of state.automation?.plans??[])if(['active','paused'].includes(p.status))for(const n of p.nodes)if(!n.jobId&&!n.skipped)project(p.projectId).scheduled.add(n.taskId);
+    const project=id=>{if(!this.#projects.has(id))this.#projects.set(id,{tasks:[],jobs:[],versions:[],scheduled:new Set(),queue:new Map(),bySection:new Map(),children:new Map(),dependents:new Map()});return this.#projects.get(id);};
+    for(const p of state.automation?.plans??[])if(['active','paused'].includes(p.status))for(const n of p.nodes)if(!n.skipped){if(!n.jobId)project(p.projectId).scheduled.add(n.taskId);if(p.queueLanes)project(p.projectId).queue.set(n.taskId,n);}
     for(const t of state.tasks){this.#tasks.set(t.id,t);const p=project(t.projectId);p.tasks.push(t);if(t.parentId){if(!p.children.has(t.parentId))p.children.set(t.parentId,[]);p.children.get(t.parentId).push(t);}for(const id of t.dependsOn??[]){if(!p.dependents.has(id))p.dependents.set(id,[]);p.dependents.get(id).push(t);}}
     for(const j of state.jobs){this.#jobs.set(j.id,j);const projectId=j.projectId??paths.get(normalize(j.path));this.#jobProjects.set(j.id,projectId);const p=project(projectId);p.jobs.push(j);const owner=this.#tasks.get(j.taskId),key=owner?.sectionId??'task:'+j.taskId;if(!p.bySection.has(key))p.bySection.set(key,[]);p.bySection.get(key).push(j);}
     for(const v of state.versionRecords??[])if(!v.deletedAt)project(v.projectId).versions.push(v);
   }
   task(projectId,id){const t=this.#tasks.get(id);if(!t||t.projectId!==projectId)fail(404,'任务不存在或不属于本项目');return t;}
-  lane(t,p){return t.status==='todo'&&p.scheduled.has(t.id)?'running':t.status;}
-  project(id){return this.#projects.get(id)??{tasks:[],jobs:[],versions:[],scheduled:new Set(),bySection:new Map(),children:new Map(),dependents:new Map()};}
+  lane(t,p){
+    const node=p.queue.get(t.id),job=this.#jobs.get(t.currentJobId);
+    if(t.status==='todo'&&node&&!node.jobId)return 'running';
+    return t.status==='running'&&!job?.executionLane&&['queued','sending'].includes(job?.status)?'todo':t.status;
+  }
+  project(id){return this.#projects.get(id)??{tasks:[],jobs:[],versions:[],scheduled:new Set(),queue:new Map(),bySection:new Map(),children:new Map(),dependents:new Map()};}
   page(rows,params,scope,revision=hash(rows)){
     const limit=Number(params.get('limit')??50);if(!Number.isInteger(limit)||limit<1||limit>200)fail(400,'分页数量须为1–200');
     let offset=0;const cursor=params.get('cursor');
@@ -63,9 +67,10 @@ export class PanelQueries{
       if(priority!==null&&priority!==''&&!/^[0-3]$/.test(priority))fail(400,'优先级无效');
       let attrs;try{attrs=JSON.parse(params.get('attributes')??'{}');if(!attrs||Array.isArray(attrs)||typeof attrs!=='object')throw Error();}catch{fail(400,'属性筛选无效');}
       const all=p.tasks.filter(t=>!t.archivedAt),filtered=all.filter(t=>(!status||t.status===status)&&(priority===null||priority===''||(t.priority??2)===Number(priority))&&Object.entries(attrs).every(([g,o])=>!o||(o==='@none'?!attributesOf(t).some(a=>a.groupId===g):attributesOf(t).some(a=>a.groupId===g&&a.optionId===o))));
-      const rows=filtered.filter(t=>!lane||this.lane(t,p)===lane).sort((a,b)=>(sort==='priority'?(a.priority??2)-(b.priority??2):sort==='priority-reverse'?(b.priority??2)-(a.priority??2):0)||(sort==='oldest'?String(a.createdAt??'').localeCompare(b.createdAt??''):String(b.createdAt??'').localeCompare(a.createdAt??''))||a.id.localeCompare(b.id));
-      p.listRevision??=hash([p.tasks.map(taskSummary),p.tasks.map(t=>this.#jobs.get(t.currentJobId)).filter(Boolean).map(jobSummary),[...p.scheduled]]);
-      const summaries=rows.map(summary),page=this.page(summaries,params,scope,p.listRevision),related=new Map();
+      const queueOrder=t=>p.queue.get(t.id)?.queueOrder??0;
+      const rows=filtered.filter(t=>!lane||this.lane(t,p)===lane).sort((a,b)=>(lane==='running'?queueOrder(a)-queueOrder(b):0)||(sort==='priority'?(a.priority??2)-(b.priority??2):sort==='priority-reverse'?(b.priority??2)-(a.priority??2):0)||(sort==='oldest'?String(a.createdAt??'').localeCompare(b.createdAt??''):String(b.createdAt??'').localeCompare(a.createdAt??''))||a.id.localeCompare(b.id));
+      p.listRevision??=hash([p.tasks.map(taskSummary),p.tasks.map(t=>this.#jobs.get(t.currentJobId)).filter(Boolean).map(jobSummary),[...p.scheduled],[...p.queue].map(([id,node])=>[id,node.executionLane,node.queueOrder])]);
+      const page=this.page(rows.map(summary),params,scope,p.listRevision),related=new Map();
       // Relations are lookup DTOs, never additional visible cards or bodies.
       const visit=t=>{if(!t||t.projectId!==projectId||related.has(t.id))return;related.set(t.id,relatedTask(t));for(const d of t.dependsOn??[])visit(this.#tasks.get(d));};
       for(const t of page.items){visit(this.#tasks.get(t.id));for(const child of p.children.get(t.id)??[])visit(child);for(const next of p.dependents.get(t.id)??[])visit(next);}
@@ -81,7 +86,7 @@ export class PanelQueries{
       const reviewReceipt=history?.findLast(e=>e.type==='approved'&&e.jobId===t.currentJobId);
       const returned=t.status==='todo'&&!t.currentJobId?this.#jobs.get(history?.findLast(e=>e.type==='returned')?.jobId):null;
       if(returned?.taskId===t.id&&returned.projectId===projectId)body.returnedResult=jobDetail(returned);
-      return {task:{executionRevision:instructionHash(t),...body,...(completionReceipt?{completionReceipt}:{}),...(reviewReceipt?{reviewReceipt}:{}),_partial:false,roundCount:rounds.length,historyCount:history?.length??0,jobCount:jobIds?.length??0},job:job?.projectId===projectId?{...jobDetail(job),suggestion:executionSuggestion(job.finalResult??job.result),_stepCount:rounds.find(r=>r.roundId===roundIdOf(job)&&r.job.taskId===job.taskId)?.steps.length??1,_roundIndex:rounds.findIndex(r=>r.roundId===roundIdOf(job)&&r.job.taskId===job.taskId)}:null};
+      return {task:{executionRevision:instructionHash(t),...body,executionPending:p.scheduled.has(t.id),...(completionReceipt?{completionReceipt}:{}),...(reviewReceipt?{reviewReceipt}:{}),_partial:false,roundCount:rounds.length,historyCount:history?.length??0,jobCount:jobIds?.length??0},job:job?.projectId===projectId?{...jobDetail(job),suggestion:executionSuggestion(job.finalResult??job.result),_stepCount:rounds.find(r=>r.roundId===roundIdOf(job)&&r.job.taskId===job.taskId)?.steps.length??1,_roundIndex:rounds.findIndex(r=>r.roundId===roundIdOf(job)&&r.job.taskId===job.taskId)}:null};
     }
     if(kind==='history'){
       const t=this.task(projectId,id),rows=groupRounds(p.bySection.get(t.sectionId??'task:'+t.id)??[]).reverse().map(r=>({...jobDetail(r.job),roundId:r.roundId,_stepCount:r.steps.length,_roundCreatedAt:r.createdAt}));

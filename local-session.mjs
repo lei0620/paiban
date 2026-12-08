@@ -4,7 +4,7 @@ import os from 'node:os';
 import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
 const maxRecordBytes=32*1024*1024;
-import {busy,normalize} from './core.mjs';
+import {busy,executionPath,normalize} from './core.mjs';
 import {steeringCurrentThread} from './dispatch-state.mjs';
 
 export const maxThreadReadBytes=64*1024*1024;
@@ -47,7 +47,7 @@ export function hydrateSessionTurns(response,local){
   return {...response,turns:response.turns.map(t=>{const stored=byId.get(t.id),hydrated=!t.items?.length&&stored?.items?.length?{...stored,...t,createdAt:t.createdAt??stored.createdAt,items:stored.items}:t;return stored?.model&&!t.model?{...hydrated,model:stored.model}:hydrated;})};
 }
 
-async function lookupQueueThread(bridge,id){
+export async function lookupQueueThread(bridge,id){
   const args={mode:'history',source:'codex',limit:50};
   for(let pageNumber=0;pageNumber<3;pageNumber++){
     const result=await bridge.call('list_threads',args,{attempts:1,timeoutMs:4500});
@@ -59,16 +59,35 @@ async function lookupQueueThread(bridge,id){
   }
 }
 
+export function liveThreadStatus(thread){
+  const status=thread?.status?.type??thread?.status,flags=thread?.status?.activeFlags;
+  if(flags?.includes('waitingForApproval'))return 'waitingForApproval';
+  return flags?.length&&!busy(status)?'active':status;
+}
+
+export async function listProjectQueueThreads(bridge,projectPath){
+  const args={mode:'history',source:'codex',hostId:'local',limit:50},rows=new Map(),cursors=new Set(),deadline=Date.now()+8000;
+  for(let page=0;page<30&&Date.now()<deadline;page++){
+    const result=await bridge.call('list_threads',args,{attempts:1,timeoutMs:4500});
+    if(!Array.isArray(result.threads))break;
+    for(const thread of result.threads){
+      if(!thread.archived&&thread.kind==='codex'&&thread.hostId==='local'&&normalize(thread.cwd)===normalize(projectPath))
+        rows.set(thread.id,thread);
+    }
+    if(!result.nextCursor)return [...rows.values()];
+    if(typeof result.nextCursor!=='string'||cursors.has(result.nextCursor))break;
+    cursors.add(result.nextCursor);args.cursor=result.nextCursor;
+  }
+  throw readBlocked('THREAD_READ_UNVERIFIED','项目聊天的实时目录尚未完整读取，继续排队');
+}
+
 // Check live activity before reading a transcript. The bounded tail can
 // establish a dispatch baseline, but it cannot decide whether Codex is busy.
 export async function readThreadForQueue(bridge,job,readBaseline){
   const listed=await lookupQueueThread(bridge,job.threadId).catch(()=>undefined);
   const sameTarget=thread=>thread?.id===job.threadId&&thread.kind==='codex'&&
-    thread.hostId==='local'&&normalize(thread.cwd)===normalize(job.path);
-  const reportedStatus=listed?.status?.type??listed?.status;
-  const flags=listed?.status?.activeFlags;
-  const status=flags?.includes('waitingForApproval')?'waitingForApproval':
-    flags?.length&&!busy(reportedStatus)?'active':reportedStatus;
+    thread.hostId==='local'&&normalize(thread.cwd)===normalize(executionPath(job));
+  const status=liveThreadStatus(listed);
   const live=sameTarget(listed)?{...listed,status}:null;
   if(live&&busy(status)&&(!steeringCurrentThread(job)||status==='waitingForApproval')){
     return {thread:live,turns:[]};

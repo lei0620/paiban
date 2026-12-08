@@ -91,19 +91,23 @@ export function organizationValues({draft=false}={}){
 }
 // A save receipt survives an execution failure or lost response. Explicit retry
 // reuses both the card and request ID; content changes require resolving that run.
-export async function submitEditorTask({projectId,id,values,execute,currentThreadId,currentThreadMode,receipt,request,post,onReceipt,readTask,manualAcceptance=false}){
+export async function submitEditorTask({projectId,id,values,execute,currentThreadId,currentThreadMode,receipt,request,post,onReceipt,readTask,manualAcceptance=false,projectExecution=false,queueLanes=false}){
   const signature=currentThreadId?JSON.stringify({values,currentThreadId,...(currentThreadMode?{currentThreadMode}:{})}):JSON.stringify(values);
-  if(!id&&receipt?.id&&receipt.attempted&&readTask){
+  if(receipt?.id&&receipt.attempted&&readTask){
     const previous=await readTask(receipt.id);
     if(previous?.id!==receipt.id||previous.projectId!==projectId)throw Error('无法核对原卡片归属，已保留草稿与执行回执');
-    if(previous.status==='done'){
+    if(!id&&previous.status==='done'&&execute){
       if(receipt.signature===signature)return {saved:receipt,settled:true,scheduled:false};
       // Retire only a confirmed completed creation, never an unresolved send.
       // Persist retirement before saving so a failed new save cannot reuse its ID.
       receipt=null;onReceipt(null);
+    }else if(execute&&receipt.signature!==signature){
+      if(previous.lastJobStatus==='uncertain'||previous.initialDispatch)throw Object.assign(Error('原卡的发送结果待核对'),{taskId:previous.id});
+      if(previous.executionPending||previous.status!=='todo')return {saved:receipt,settled:true,scheduled:previous.executionPending||previous.status==='running'};
+      receipt={...receipt,attempted:false};onReceipt(receipt);
     }
   }
-  if(receipt?.attempted&&receipt.signature!==signature)throw Error('上次执行状态尚待核对，请先关闭窗口查看原卡片；未另建或重发任务');
+  if(execute&&receipt?.attempted&&receipt.signature!==signature)throw Error('原卡的发送结果待核对');
   if(receipt?.savePending&&receipt.signature!==signature)throw Error('上次保存回执尚待核对，请先按原内容重试；未重复创建任务');
   let saved=receipt;
   if(!saved?.id||saved.savePending||saved.signature!==signature){
@@ -119,7 +123,7 @@ export async function submitEditorTask({projectId,id,values,execute,currentThrea
   const wasAttempted=saved.attempted===true;
   saved={...saved,attempted:true};onReceipt(saved);
   let result;
-  try{const accepted=manualAcceptance&&!currentThreadId?{accept:true,expectedRevision:(await readTask(saved.id)).executionRevision}:{};result=await post(currentThreadId?'tasks/send-current':'tasks/execute',{projectId,id:saved.id,...accepted,...(currentThreadId?{threadId:currentThreadId,...(currentThreadMode?{currentThreadMode}:{})}:{}),requestId:request('execute:'+saved.id,signature)});}
+  try{const accepted=manualAcceptance&&!currentThreadId?{accept:true,projectExecution,...(queueLanes?{queueLanes}:{}),expectedRevision:(await readTask(saved.id)).executionRevision}:{};result=await post(currentThreadId?'tasks/send-current':'tasks/execute',{projectId,id:saved.id,...accepted,...(currentThreadId?{threadId:currentThreadId,...(currentThreadMode?{currentThreadMode}:{})}:{}),requestId:request('execute:'+saved.id,signature)});}
   catch(error){if((error.notSent===true||currentThreadId&&error.notApplied===true)&&!wasAttempted){saved={...saved,attempted:false};onReceipt(saved);}throw error;}
   return {saved,...result};
 }
@@ -186,10 +190,11 @@ function dependencySummary(task,byId,state){
   return `<details class="task-dependencies" data-dependency-task="${esc(task.id)}"><summary title="${esc(summary)}"><span class="dependency-summary-text">${esc(summary)}</span><span class="dependency-disclosure" aria-hidden="true"><span class="dependency-expand">展开</span><span class="dependency-collapse">收起</span></span></summary><div class="dependency-content"><p class="dependency-heading">需要先完成</p><ul>${parents.map(t=>link(t,'前置')).join('')}</ul></div></details>`;
 }
 export function renderTaskGroups(s,items,lane,render,renderGroups){
+  const useDependencies=!s.service?.executionLanesSupported;
   const byId=new Map((s.tasks??items).filter(t=>t.projectId===items[0]?.projectId).map(t=>[t.id,t]));
   const renderList=tasks=>{
-    const ordered=lane!=='done'&&dependencySortEnabled()?dependencyOrder(tasks,s.tasks??items):tasks;
-    return ordered.map(t=>render(t,lane==='done'?'':dependencySummary(t,byId,s))).join('');
+    const ordered=useDependencies&&lane!=='done'&&dependencySortEnabled()?dependencyOrder(tasks,s.tasks??items):tasks;
+    return ordered.map(t=>render(t,useDependencies&&lane!=='done'?dependencySummary(t,byId,s):'')).join('');
   };
   if(renderGroups)return renderGroups(renderList);
   if(lane==='running')return renderList(items);

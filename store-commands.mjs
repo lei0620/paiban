@@ -1,5 +1,5 @@
 import {createTask,updateTask,setTaskPriority,executeTask,retryReviewedTask,approveTask,returnTaskToTodo} from './board.mjs';
-import {startPlan,controlPlan,acceptManualTask} from './automation.mjs';
+import {startPlan,controlPlan,acceptManualTask,moveExecutionTask} from './automation.mjs';
 import {applySuggestions} from './task-sections.mjs';
 import {classify} from './capture.mjs';
 import {maintenanceWaiting} from './maintenance.mjs';
@@ -18,6 +18,7 @@ export const storeCommands={
   returnTask:(draft,{input,policy})=>returnTaskToTodo(draft,input,policy),
   startPlan:(draft,{input,manualAcceptance=false})=>{if(manualAcceptance)return acceptManualTask(draft,input);requireExecutionOpen(draft);return startPlan(draft,input);},
   controlPlan:(draft,{input})=>{if(input.action==='resume')requireExecutionOpen(draft);return controlPlan(draft,input);},
+  moveExecutionTask:(draft,{input})=>{requireExecutionOpen(draft);return moveExecutionTask(draft,input);},
   recordJob:(draft,{id,patch,allowed})=>{
     const job=draft.jobs.find(j=>j.id===id);
     if(!job||allowed&&!allowed.includes(job.status))return false;

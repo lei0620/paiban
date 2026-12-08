@@ -1,5 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {normalize} from './core.mjs';
+import {projectPoolView} from './project-execution.mjs';
+import {executionStrategy} from './execution-lanes.mjs';
 
 export function initializeWorkspace(state){
   state.workspace??={version:1,deviceId:randomUUID(),deviceLabel:'',controllerProjectId:'',mappings:{}};
@@ -43,6 +45,7 @@ export function workspaceReason(state,project){
   return '';
 }
 export function workspaceView(state,projects){
-  const {projectReferences,projectReferenceTags,projectReferenceGroups,taskGroups,projectBoard,...w}=state.workspace;
-  return {...w,projects:projects.map(p=>({projectId:p.projectId,label:p.label,path:p.path,repository:p.repository??null,repositoryReason:p.repositoryReason??'',mapping:w.mappings[p.projectId]??null,reason:workspaceReason(state,p)}))};
+  const {projectReferences,projectReferenceTags,projectReferenceGroups,taskGroups,projectBoard,executionPools,serialExecution,executionStrategies,...w}=state.workspace;
+  return {...w,executionPools:projectPoolView(state),executionStrategies:Object.fromEntries(projects.map(project=>[project.projectId,executionStrategy(state,project.projectId)])),
+    projects:projects.map(p=>({projectId:p.projectId,label:p.label,path:p.path,repository:p.repository??null,repositoryReason:p.repositoryReason??'',mapping:w.mappings[p.projectId]??null,reason:workspaceReason(state,p)}))};
 }

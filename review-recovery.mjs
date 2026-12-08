@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
-import {normalize,queuedThreadReason} from './core.mjs';
+import {executionPath,normalize,queuedThreadReason} from './core.mjs';
 import {pendingInitialDispatches} from './dispatch-state.mjs';
 import {handoffPending} from './handoff-state.mjs';
 
@@ -62,12 +62,12 @@ export function assertReviewTarget(repository,target){
   if(repository.getTask(target.task.value.id)?.revision!==target.task.revision||repository.getJob(target.job.value.id)?.revision!==target.job.revision)throw Error('核对期间任务或轮次已变化，请刷新后重试');
 }
 export function validateReviewThread(thread,job){
-  if(thread?.id!==job.threadId||thread?.kind!=='codex'||thread?.hostId!=='local'||!thread.cwd||normalize(thread.cwd)!==normalize(job.path))throw Error('无法确认原对话属于本机项目，请刷新后核对');
+  if(thread?.id!==job.threadId||thread?.kind!=='codex'||thread?.hostId!=='local'||!thread.cwd||normalize(thread.cwd)!==normalize(executionPath(job)))throw Error('无法确认原对话属于本机项目，请刷新后核对');
   return typeof thread.status==='string'?thread.status:thread.status?.type;
 }
 export async function inspectReviewThread(bridge,reader,job,{read}={}){
   const index=reader.identity?.(job.threadId);
-  if(index&&(index.id!==job.threadId||normalize(index.cwd)!==normalize(job.path)))throw Error('本机索引与原对话项目不一致');
+  if(index&&(index.id!==job.threadId||normalize(index.cwd)!==normalize(executionPath(job))))throw Error('本机索引与原对话项目不一致');
   if(read&&index?.archived===false){
     let result;try{result=recoveryThreadView(await read(job.threadId),job.threadId);}catch{}
     if(result){const status=validateReviewThread(result.thread,job);if(result.thread.archived!==true&&['idle','active','running','inProgress','waitingForInput'].includes(status))return {thread:result.thread,archived:false,idle:status==='idle'};}
@@ -99,7 +99,7 @@ export async function inspectReviewThread(bridge,reader,job,{read}={}){
 // consistent recovery copy while the desktop may continue writing its WAL.
 export async function backupReviewThread(reader,job,{backupRoot,now=new Date()}={}){
   const identity=reader.identity?.(job.threadId);
-  if(!identity?.archived||identity.id!==job.threadId||normalize(identity.cwd)!==normalize(job.path))throw Error('无法核实归档日志，尚未恢复原对话');
+  if(!identity?.archived||identity.id!==job.threadId||normalize(identity.cwd)!==normalize(executionPath(job)))throw Error('无法核实归档日志，尚未恢复原对话');
   const home=path.dirname(identity.registry),files=[...new Set([identity.file,reader.locate?.(job.threadId),identity.registry,identity.registry+'-wal',identity.registry+'-shm',path.join(home,'session_index.jsonl'),path.join(home,'.codex-global-state.json')].filter(Boolean))];
   if(files.some(file=>!/^c:[\\/]/i.test(file)))throw Error('恢复涉及未授权磁盘，未修改原对话');
   if(typeof backupRoot!=='string'||!path.isAbsolute(backupRoot))throw Error('请先配置本机备份目录，未修改原对话');

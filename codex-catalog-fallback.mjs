@@ -64,7 +64,8 @@ export function listLocalIndexThreads(paths,{command=codexCommand(),args=['app-s
 }
 
 export async function localCatalogFallback({projects,state,previousThreads=[]},options={}){
-  const paths=[...new Set(projects.filter(p=>p.hostId==='local'&&p.path).map(p=>p.path))];
+  const paths=[...new Set([...projects.filter(p=>p.hostId==='local'&&p.path).map(p=>p.path),
+    ...state.jobs.filter(job=>job.isolatedWorktree&&job.workspacePath&&projects.some(project=>project.projectId===job.projectId)).map(job=>job.workspacePath)])];
   const rows=await (options.listIndexThreads??listLocalIndexThreads)(paths,options.index);
   // Catalog recovery must not load every full transcript into the desktop.
   // Large image chats can exhaust the renderer during a bulk read. An indexed

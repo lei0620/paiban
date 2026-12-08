@@ -109,11 +109,11 @@ export function executeTask(state,input,catalog,policy={}){
     if(existing.taskId!==task.id||(existing.threadId!==input.threadId&&existing.requestedThreadId!==input.threadId)||existing.executeSignature!==signature)fail('执行请求标识已被其他任务或指令使用');
     return {task,job:existing,duplicate:true};
   }
-  if(policy.deliveryKind===CURRENT_THREAD_DELIVERY&&state.automation.plans.some(plan=>['active','paused'].includes(plan.status)&&plan.nodes.some(node=>node.taskId===task.id&&!node.skipped&&!node.jobId)))fail('此任务已有执行安排，请从原安排继续或取消后再发送本对话');
-  if(task.pendingParentId)fail('父任务尚未在本机接续，不能执行');
-  if(task.pendingDependencies?.length)fail('前置任务尚未在本机接续，不能执行');
+  if(policy.deliveryKind===CURRENT_THREAD_DELIVERY&&!policy.planId&&state.automation.plans.some(plan=>['active','paused'].includes(plan.status)&&plan.nodes.some(node=>node.taskId===task.id&&!node.skipped&&!node.jobId)))fail('此任务已有执行安排，请从原安排继续或取消后再发送本对话');
+  if(!policy.executionLane&&task.pendingParentId)fail('父任务尚未在本机接续，不能执行');
+  if(!policy.executionLane&&task.pendingDependencies?.length)fail('前置任务尚未在本机接续，不能执行');
   if(['discussion','confirmation'].includes(task.workflowStage))fail('请先确认方案，再手动执行');
-  if(!policy.deferDependencies&&(task.dependsOn??[]).some(id=>!dependencySatisfied(state.tasks.find(t=>t.id===id),state.jobs,policy.gate)))fail(policy.gate==='reviewed'?'此安排要求前置任务审阅通过，请先完成依赖':'前置任务本轮尚未确认正常结束，请先完成依赖');
+  if(!policy.executionLane&&!policy.deferDependencies&&(task.dependsOn??[]).some(id=>!dependencySatisfied(state.tasks.find(t=>t.id===id),state.jobs,policy.gate)))fail(policy.gate==='reviewed'?'此安排要求前置任务审阅通过，请先完成依赖':'前置任务本轮尚未确认正常结束，请先完成依赖');
   if(task.status!=='todo'||state.jobs.some(j=>j.taskId===task.id&&activeStatuses.has(j.status)))fail('此任务已执行或仍需审阅，不能重复发送');
   const project=catalog.projects.find(p=>p.projectId===task.projectId);
   if(!project||normalize(project.path)!==normalize(task.path))fail('项目路径已变更，请核对项目后重新创建任务');
@@ -122,10 +122,17 @@ export function executeTask(state,input,catalog,policy={}){
   if(task.pendingContinuation&&!previous)fail('原接续记录已变化，请核对当前卡片');
   if(previous&&previous.threadId!==input.threadId&&!policy.initialSubmitted&&!(policy.desiredModel&&sameModelSeries(catalog.threads.find(t=>t.id===input.threadId),policy.desiredModel)))fail('请继续当前卡片的原对话');
   const prompt=previous?(previous.threadId!==input.threadId?(task.description||task.title)+(task.reviewNote?'\n\n本次反馈：\n'+task.reviewNote:''):(task.reviewNote||continueTaskPrompt)):(task.description||task.title);
-  const [row]=validateBatch([{projectId:task.projectId,threadId:input.threadId,prompt}],catalog.projects,catalog.threads);
+  const workspace=policy.poolLane?.path??policy.worktreePath;
+  const executionProjects=workspace?catalog.projects.map(p=>p.projectId===task.projectId?{...p,path:workspace}:p):catalog.projects;
+  const [row]=validateBatch([{projectId:task.projectId,threadId:input.threadId,prompt}],executionProjects,catalog.threads);
   const target=catalog.threads.find(t=>t.id===row.threadId);
   const job={...row,contextSnapshot:sectionContext(state,task),...(sectionFor(state,task)?{sectionSnapshot:structuredClone(sectionFor(state,task))}:{}),autoPlanId:policy.planId,allowParallel:policy.allowParallel===true,writePaths:structuredClone(task.execution?.writePaths??[]),workUnit:policy.workUnit,dependencyIds:[...(task.dependsOn??[])],dependencyGate:policy.gate??'completed',attachments:structuredClone(task.attachments??[]),id:policy.jobId??randomUUID(),taskId:task.id,taskTitle:task.title,taskCode:task.shortId??task.id,taskTag:task.tag,taskPriority:task.priority??2,taskAttributes:structuredClone(task.attributes??[]),...threadModelRecord(target),executeRequestId:rid,executeSignature:signature,batchId:rid,status:'queued',createdAt:now(),message:'已手动执行，等待项目空闲'};
   job.requestedThreadId=input.threadId;job.basePrompt=task.description||task.title;job.feedbackText=previous?task.reviewNote??'':'';
+  if(policy.executionLane){job.executionLane=policy.executionLane;job.dependencyIds=[];if(task.execution?.resourceKey)job.resourceKey=task.execution.resourceKey;}
+  if(policy.retainThread)job.retainThread=true;
+  if(workspace)Object.assign(job,{path:task.path,workspacePath:workspace});
+  if(policy.poolLane)Object.assign(job,{poolLane:policy.poolLane.id,resourceKey:task.execution?.resourceKey??'',poolCheckpoint:policy.poolCheckpoint});
+  if(policy.worktreePath)job.isolatedWorktree=true;
   if(policy.deliveryKind===CURRENT_THREAD_DELIVERY){job.deliveryKind=CURRENT_THREAD_DELIVERY;job.message='已加入本对话队列，等待当前轮次结束';}
   if(policy.currentThreadMode){job.currentThreadMode=policy.currentThreadMode;job.message=policy.currentThreadMode==='steer'?'已接收，准备引导当前聊天':'已加入当前聊天队列';}
   // Derive these inside the enqueue transaction, alongside the job's write paths.
@@ -141,9 +148,11 @@ export function syncTaskStates(state){
   for(const task of state.tasks){
     if(task.status==='done'||task.status==='todo')continue;
     const job=currentJob(state,task);if(!job)continue;
-    const next=['queued','sending','submitted','running'].includes(job.status)?'running':'review';
+    const complete=job.executionLane&&job.status==='completed'&&job.turnId&&!job.awaitingUser&&!job.modelMismatch;
+    const next=complete?'done':['queued','sending','submitted','running'].includes(job.status)?'running':'review';
     if(task.status!==next||task.lastJobStatus!==job.status){
       task.status=next;task.lastJobStatus=job.status;
+      if(complete)task.completedAt=job.finishedAt??now();
       event(task,'execution-status',{jobId:job.id,jobStatus:job.status,message:job.message??'',error:job.error??''});
     }
   }

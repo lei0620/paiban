@@ -1,4 +1,4 @@
-import {handoffLockReason,assertNoHandoff} from './handoff-state.mjs';
+import {handoffLockReason,assertNoHandoff,handoffPending} from './handoff-state.mjs';
 import {sectionFor} from './task-sections.mjs';
 import {randomUUID} from 'node:crypto';
 import {busy,normalize,parallelCompatible,parallelConflict,dependencySatisfied,executionSlotCount,sourceAwareJob,sourceAwareJobs} from './core.mjs';
@@ -8,9 +8,21 @@ import {canonicalTitle,defaultModelKey,titlePurpose} from './model-routing.mjs';
 import {consumeMaintenance,maintenanceWaiting} from './maintenance.mjs';
 import {desiredModel,seriesRouteKey,trustedSeriesThread,modelReallocation} from './default-model.mjs';
 import {dispatchQueueJobs} from './dispatch-state.mjs';
-import {isTransientThreadRead} from './local-session.mjs';
+import {isTransientThreadRead,liveThreadStatus} from './local-session.mjs';
+import {executionPools,projectPool,serialPool,serialConfiguredPool} from './project-execution.mjs';
+import {executionEntries,executionLanes,executionStrategy,parallelSlots,serialHead} from './execution-lanes.mjs';
 const now=()=>new Date().toISOString();
 const active=new Set(['queued','sending','submitted','running','uncertain']);
+const legacyBatchLimit=20,projectBatchLimit=100;
+function existingExecutionThreadId(state,task){
+  const route=Object.values(state.automation.routes).find(r=>r.baseKey===moduleKey(task)&&r.status==='ready');
+  return route?.threadId||state.bindings?.[task.projectId];
+}
+function batchCandidateIds(state,projectId,queueLanes=false){
+  const owned=new Set(state.automation.plans.filter(p=>p.projectId===projectId&&['active','paused'].includes(p.status)).flatMap(p=>p.nodes.filter(n=>!n.skipped).map(n=>n.taskId)));
+  const inFlight=new Set(dispatchQueueJobs(state).filter(j=>active.has(j.status)).map(j=>j.taskId));
+  return new Set(state.tasks.filter(t=>t.projectId===projectId&&t.status==='todo'&&!t.archivedAt&&!t.boardSyncReplica&&!t.initialDispatch&&(!t.syncReserved||t.syncReservationConfirmed)&&(queueLanes||!t.pendingParentId&&!t.pendingDependencies?.length)&&!handoffPending(t)&&!['discussion','confirmation'].includes(t.workflowStage)&&!owned.has(t.id)&&!inFlight.has(t.id)).map(t=>t.id));
+}
 const recoveryDelay=attempts=>[5000,15000,30000,60000][Math.min(attempts-1,3)];
 function resumeVerifiedPlan(state,plan){
   const recovery=plan.automaticRecovery;
@@ -32,17 +44,21 @@ export function initializeAutomation(state){
   state.automation??={plans:[],routes:{}};
   if(!Array.isArray(state.automation.plans)||!state.automation.routes)throw Error('自动执行配置无效，已停止加载');
   const resume=consumeMaintenance(state);
-  for(const p of state.automation.plans)if(p.status==='active'&&!resume.has(p.id)&&!(Array.isArray(p.nodes)&&p.nodes.length>0&&p.nodes.every(n=>{if(n.skipped)return true;const t=state.tasks.find(t=>t.id===n.taskId),j=state.jobs.find(j=>j.id===n.jobId);return !t?.initialDispatch&&(!n.jobId&&t?.status==='todo'&&instructionMatches(t,n.hash)||j?.autoPlanId===p.id&&j.taskId===t?.id&&(j.status==='completed'&&!j.awaitingUser&&!j.modelMismatch||j.status==='released'&&n.acknowledged||j.status==='queued'&&instructionMatches(t,n.hash)&&!j.sentAt&&!j.receipt&&!j.turnId&&!j.correlationToken));}))) {p.status='paused';p.reason='服务已重启，请确认后继续剩余任务';}
+  for(const pool of executionPools(state))for(const lane of pool.lanes)if(lane.rotation?.phase==='creating')lane.rotation.phase='uncertain';
+  for(const p of state.automation.plans)if(p.status==='active'&&!p.queueLanes&&!resume.has(p.id)&&!(Array.isArray(p.nodes)&&p.nodes.length>0&&p.nodes.every(n=>{if(n.skipped)return true;const t=state.tasks.find(t=>t.id===n.taskId),j=state.jobs.find(j=>j.id===n.jobId);return !t?.initialDispatch&&(!n.jobId&&t?.status==='todo'&&instructionMatches(t,n.hash)||j?.autoPlanId===p.id&&j.taskId===t?.id&&(j.status==='completed'&&!j.awaitingUser&&!j.modelMismatch||j.status==='released'&&n.acknowledged||j.status==='queued'&&instructionMatches(t,n.hash)&&!j.sentAt&&!j.receipt&&!j.turnId&&!j.correlationToken));}))) {p.status='paused';p.reason='服务已重启，请确认后继续剩余任务';}
   for(const r of Object.values(state.automation.routes))if(r.status==='creating'){if(r.initialDispatch){r.initialDispatch.phase='uncertain';const task=state.tasks.find(t=>t.id===r.initialDispatch.taskId);if(task?.initialDispatch)task.initialDispatch.phase='uncertain';if(r.initialDispatch.handoffId&&task?.handoff?.id===r.initialDispatch.handoffId){task.handoff.phase='uncertain';task.handoff.error='服务重启，创建结果待核对；不会重复创建';}}r.status='uncertain';r.error='创建结果未确认，请选择已有对话核对，不能自动重建';}
 }
-function prerequisiteTasks(state,selected,projectId,gate){
+function prerequisiteTasks(state,selected,projectId,gate,limit,projectExecution){
   const tasks=new Map(state.tasks.map(t=>[t.id,t])),roots=new Set(selected.map(t=>t.id)),seen=new Set(),stack=new Set(),result=[];
+  const eligible=projectExecution?batchCandidateIds(state,projectId):null;
   const walk=id=>{
-    if(stack.has(id))throw Error('依赖关系形成循环');if(seen.has(id))return;
+    if(stack.has(id))throw Error('依赖关系形成循环：'+[...stack,id].map(key=>tasks.get(key)?.title??key).join(' → '));if(seen.has(id))return;
     if(seen.size+stack.size>=1000)throw Error('依赖关系过多，请分批核对');
     const task=tasks.get(id);
+    if(projectExecution&&!roots.has(id)&&(!task||task.archivedAt)){seen.add(id);return;}
     if(!task||task.projectId!==projectId||task.archivedAt)throw Error('前置任务不存在、已移出或不属于本项目');
     if(!roots.has(id)&&dependencySatisfied(task,state.jobs,gate)){seen.add(id);return;}
+    if(eligible&&!roots.has(id)&&!eligible.has(id)){seen.add(id);return;}
     assertNoHandoff(task);if(task.pendingParentId)throw Error('父任务尚未在本机接续');
     if(task.pendingDependencies?.length)throw Error('前置任务「'+task.title+'」尚未在本机接续');
     if(['discussion','confirmation'].includes(task.workflowStage))throw Error('请先确认前置任务「'+task.title+'」的方案');
@@ -54,21 +70,25 @@ function prerequisiteTasks(state,selected,projectId,gate){
     }
     if(task.status!=='todo'||task.syncReserved&&!task.syncReservationConfirmed)throw Error('前置任务「'+task.title+'」需先核对结果或领取状态，不会自动重试');
     stack.add(id);for(const dependency of task.dependsOn??[])walk(dependency);stack.delete(id);seen.add(id);
-    const existing=state.automation.plans.find(p=>['active','paused'].includes(p.status)&&p.nodes.some(n=>n.taskId===id&&!n.jobId&&!n.skipped));
-    if(existing&&!roots.has(id)){if(existing.status==='paused')throw Error('前置任务「'+task.title+'」已暂停，请先继续原安排');return;}
-    result.push(task);if(result.length>20)throw Error('含前置任务超过20项，请分批安排');
+    if(!projectExecution&&!roots.has(id)){
+      const existing=state.automation.plans.find(p=>['active','paused'].includes(p.status)&&p.nodes.some(n=>n.taskId===id&&!n.jobId&&!n.skipped));
+      if(existing?.status==='paused')throw Error('前置任务「'+task.title+'」已暂停，请先继续原安排');
+      if(existing)return;
+    }
+    result.push(task);if(result.length>limit)throw Object.assign(Error('本批含前置任务超过 '+limit+' 张，请减少本次选中的卡片'),{code:'BATCH_TOO_LARGE'});
   };
   for(const task of selected)walk(task.id);return result;
 }
 export function startPlan(state,input){
-  const accepted=input.manualAcceptance===true;
+  const accepted=input.manualAcceptance===true,queueLanes=input.queueLanes===true;
+  const limit=input.projectExecution===true?projectBatchLimit:legacyBatchLimit;
   const {projectId,ids,requestId}=input,old=state.automation.plans.find(p=>p.requestId===requestId),maxConcurrent=input.maxConcurrent??old?.maxConcurrent??0,gate=input.pausedPlanId!==undefined?(old?.gate??state.automation.plans.find(p=>p.id===input.pausedPlanId)?.gate??'completed'):(input.gate??'completed');
-  if(typeof requestId!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(requestId)||!Array.isArray(ids)||!ids.length||ids.length>20||new Set(ids).size!==ids.length||![0,1,2].includes(maxConcurrent)||!['reviewed','completed'].includes(gate))throw Error('请选择 1–20 个不同任务、执行节奏与依赖放行方式');
+  if(typeof requestId!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(requestId)||!Array.isArray(ids)||!ids.length||ids.length>limit||new Set(ids).size!==ids.length||![0,1,2].includes(maxConcurrent)||!['reviewed','completed'].includes(gate))throw Error('请选择 1–'+limit+' 张不同的待执行任务');
   const manual=input.pausedPlanId!==undefined;
   if(manual&&(typeof input.pausedPlanId!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(input.pausedPlanId)||ids.length!==1||input.includeDependencies===true))throw Error('手动执行只能接管暂停安排中的单个未发送任务');
-  const signature=JSON.stringify([projectId,[...ids].sort(),maxConcurrent,gate,...(input.includeDependencies===true?['with-dependencies']:[]),...(manual?['paused-task',input.pausedPlanId]:[]),...(accepted?['manual-acceptance']:[])]);
+  const signature=JSON.stringify([projectId,queueLanes?ids:[...ids].sort(),maxConcurrent,gate,...(input.includeDependencies===true&&!queueLanes?['with-dependencies']:[]),...(manual?['paused-task',input.pausedPlanId]:[]),...(accepted?['manual-acceptance']:[]),...(input.projectExecution?['project-execution']:[]),...(queueLanes?['queue-lanes']:[])]);
   if(old){if(old.signature!==signature)throw Error('请求标识已用于其他自动计划');return {plan:old,duplicate:true};}
-  let tasks=ids.map(id=>{const task=state.tasks.find(t=>t.id===id&&t.projectId===projectId&&!t.archivedAt);if(!task||task.status!=='todo'||!accepted&&task.syncReserved&&!task.syncReservationConfirmed)throw Error('仅本项目待执行且无未知领取的任务可加入计划');if(!accepted){assertNoHandoff(task);if(task.pendingParentId)throw Error('父任务尚未在本机接续');if(task.pendingDependencies?.length)throw Error('前置任务尚未在本机接续');if(['discussion','confirmation'].includes(task.workflowStage))throw Error('请先确认讨论中的任务方案');}if(accepted&&(task.initialDispatch||dispatchQueueJobs(state).some(j=>j.taskId===task.id&&active.has(j.status))))throw Error('当前任务已有执行或提交待核对记录，不会重复接收');return task;});
+  let tasks=ids.map(id=>{const task=state.tasks.find(t=>t.id===id&&t.projectId===projectId&&!t.archivedAt&&!t.boardSyncReplica);if(!task||task.status!=='todo'||!accepted&&task.syncReserved&&!task.syncReservationConfirmed)throw Error('仅本项目待执行且无未知领取的任务可加入计划');if(!accepted||queueLanes)assertNoHandoff(task);if(!accepted){if(!queueLanes&&task.pendingParentId)throw Error('父任务尚未在本机接续');if(!queueLanes&&task.pendingDependencies?.length)throw Error('前置任务尚未在本机接续');if(['discussion','confirmation'].includes(task.workflowStage))throw Error('请先确认讨论中的任务方案');}if((accepted||input.projectExecution||queueLanes)&&(task.initialDispatch||dispatchQueueJobs(state).some(j=>j.taskId===task.id&&active.has(j.status))))throw Error('当前任务已有执行或提交待核对记录，不会重复接收');return task;});
   let sourceNode;
   if(manual){
     const source=state.automation.plans.find(p=>p.id===input.pausedPlanId&&p.projectId===projectId);
@@ -78,22 +98,71 @@ export function startPlan(state,input){
     sourceNode=owned[0];
   }
   if(state.automation.plans.some(p=>['active','paused'].includes(p.status)&&p.nodes.some(n=>ids.includes(n.taskId)&&!n.jobId&&!n.skipped&&n!==sourceNode)))throw Error('所选任务已经在自动计划中，请先继续或停止原计划');
-  if(input.includeDependencies===true)tasks=prerequisiteTasks(state,tasks,projectId,gate);
-  const seen=new Set(),stack=new Set(),walk=id=>{if(stack.has(id))throw Error('依赖关系形成循环');if(seen.has(id))return;const t=state.tasks.find(t=>t.id===id);if(!t||t.projectId!==projectId||t.archivedAt)throw Error('依赖任务不存在或不属于本项目');if(input.includeDependencies===true&&dependencySatisfied(t,state.jobs,gate)){seen.add(id);return;}stack.add(id);for(const d of t.dependsOn??[])walk(d);stack.delete(id);seen.add(id);};if(!accepted)for(const t of tasks)walk(t.id);
+  if(!queueLanes&&input.includeDependencies===true)tasks=prerequisiteTasks(state,tasks,projectId,gate,limit,input.projectExecution===true);
+  if(!queueLanes&&input.expectedDependencyIds!==undefined){
+    const additional=tasks.filter(t=>!ids.includes(t.id)).map(t=>t.id).sort();
+    if(!Array.isArray(input.expectedDependencyIds)||JSON.stringify(additional)!==JSON.stringify([...input.expectedDependencyIds].sort()))throw Error('前置任务已经变化，请重新核对批量安排');
+  }
+  const seen=new Set(),stack=new Set(),walk=id=>{if(stack.has(id))throw Error('依赖关系形成循环');if(seen.has(id))return;const t=state.tasks.find(t=>t.id===id);if(input.projectExecution&&(!t||t.archivedAt)){seen.add(id);return;}if(!t||t.projectId!==projectId||t.archivedAt)throw Error('依赖任务不存在或不属于本项目');if(input.includeDependencies===true&&dependencySatisfied(t,state.jobs,gate)){seen.add(id);return;}stack.add(id);for(const d of t.dependsOn??[])walk(d);stack.delete(id);seen.add(id);};if(!accepted&&!queueLanes)for(const t of tasks)walk(t.id);
   const plan={id:randomUUID(),requestId,signature,projectId,maxConcurrent,gate,status:'active',createdAt:now(),reason:'',nodes:tasks.map(t=>({taskId:t.id,hash:instructionHash(t),requestId:randomUUID(),status:'pending',message:'等待调度'}))};
-  if(accepted){plan.manualAcceptance=true;for(const task of tasks)if(['discussion','confirmation'].includes(task.workflowStage))task.workflowStage='ready';for(const node of plan.nodes)node.hash=instructionHash(tasks.find(t=>t.id===node.taskId));if(maintenanceWaiting(state))state.maintenance=null;}
+  if(input.projectExecution)plan.projectExecution=true;
+  if(queueLanes){
+    plan.queueLanes=true;
+    if(input.serialContextId)plan.serialContextId=input.serialContextId;
+    let order=Math.max(0,...executionEntries(state,projectId).map(({node})=>node.queueOrder));
+    for(const node of plan.nodes){node.executionLane='serial';node.queueOrder=++order;}
+  }
+  if(accepted){plan.manualAcceptance=true;for(const task of tasks)if(['discussion','confirmation'].includes(task.workflowStage))task.workflowStage='ready';for(const node of plan.nodes)node.hash=instructionHash(tasks.find(t=>t.id===node.taskId));}
   // Transfer only after every validation succeeds. Other paused nodes retain ownership.
   if(sourceNode){sourceNode.skipped=true;sourceNode.status='cancelled';sourceNode.message='已改为单项手动执行，其余任务保持暂停';}
   state.automation.plans.push(plan);return {plan};
 }
-export function acceptManualTask(state,{id,requestId,pausedPlanId,retryPreparation=false,expectedRevision}){
+export function previewProjectBatch(state,input){
+  const eligible=input.all===true?batchCandidateIds(state,input.projectId,input.queueLanes===true):null;
+  const candidateRows=eligible?state.tasks.filter(t=>eligible.has(t.id))
+    .sort((a,b)=>(a.priority??2)-(b.priority??2)||String(a.createdAt??'').localeCompare(String(b.createdAt??''))||a.id.localeCompare(b.id)):[];
+  let ids=input.all===true?candidateRows.slice(0,projectBatchLimit).map(t=>t.id):input.ids;
+  const index=new Map(state.tasks.map(t=>[t.id,t]));
+  const pool=projectPool(state,input.projectId);
+  const row=t=>({id:t.id,title:t.title,execution:{mode:t.execution?.mode,threadId:t.execution?.threadId},
+    needsChat:!(t.pendingContinuation?.threadId||t.execution?.mode==='fixed'&&t.execution.threadId||pool?.lanes.length||existingExecutionThreadId(state,t)),
+    dependsOn:(t.dependsOn??[]).flatMap(id=>{const dependency=index.get(id);return dependencySatisfied(dependency,state.jobs,input.gate)?[]:[dependency?.title??'前置卡待核对'];})});
+  if(!ids?.length)return {selected:[],added:[],remaining:0};
+  let plan;
+  for(;;){
+    try{({plan}=startPlan(structuredClone(state),{projectId:input.projectId,ids,requestId:input.requestId,maxConcurrent:input.maxConcurrent,gate:input.gate,includeDependencies:true,projectExecution:true,queueLanes:input.queueLanes===true}));break;}
+    catch(error){if(error.code!=='BATCH_TOO_LARGE'||input.all!==true||ids.length<2)throw error;ids=ids.slice(0,Math.ceil(ids.length/2));}
+  }
+  const selectedIds=new Set(ids);
+  return {selected:ids.map(id=>row(index.get(id))),added:plan.nodes.filter(n=>!selectedIds.has(n.taskId)).map(n=>row(index.get(n.taskId))),remaining:input.all===true?candidateRows.length-ids.length:0};
+}
+export function acceptManualTask(state,{id,requestId,pausedPlanId,retryPreparation=false,expectedRevision,projectExecution=false,targetThreadId,queueLanes=false,serialContextId}){
   if(typeof requestId!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(requestId))throw Error('执行请求标识无效');
   const task=state.tasks.find(t=>t.id===id&&!t.archivedAt);if(!task)throw Error('任务不存在或已移出');
   const wake=plan=>{const n=plan.nodes.find(n=>n.taskId===id);if(n&&!n.jobId&&!n.skipped&&task.status==='todo'&&!task.initialDispatch&&!state.jobs.some(j=>j.taskId===id&&active.has(j.status))){if(plan.status==='paused'){plan.status='active';plan.reason='';}if(retryPreparation){delete n.recovery;n.status='pending';}}return {plan,duplicate:true};};
-  const old=state.automation.plans.find(p=>p.requestId===requestId);if(old){if(!old.manualAcceptance||old.projectId!==task.projectId||old.nodes.length!==1||old.nodes[0].taskId!==id)throw Error('执行请求标识已用于其他任务');if(!retryPreparation)return {plan:old,duplicate:true};if(expectedRevision!==instructionHash(task))throw Error('任务内容已变化，请按最新卡片重新执行');if(['active','paused'].includes(old.status)&&!old.nodes[0].jobId&&!old.nodes[0].skipped&&!task.initialDispatch&&task.status==='todo'&&!state.jobs.some(j=>j.taskId===id&&active.has(j.status))){if(maintenanceWaiting(state))state.maintenance=null;return wake(old);}return {plan:old,duplicate:true};}
+  const old=state.automation.plans.find(p=>p.requestId===requestId);if(old){if(!old.manualAcceptance||old.projectId!==task.projectId||old.nodes.length!==1||old.nodes[0].taskId!==id||old.targetThreadId!==targetThreadId)throw Error('执行请求标识已用于其他任务或聊天');if(!retryPreparation)return {plan:old,duplicate:true};if(expectedRevision!==instructionHash(task))throw Error('任务内容已变化，请按最新卡片重新执行');if(['active','paused'].includes(old.status)&&!old.nodes[0].jobId&&!old.nodes[0].skipped&&!task.initialDispatch&&task.status==='todo'&&!state.jobs.some(j=>j.taskId===id&&active.has(j.status)))return wake(old);return {plan:old,duplicate:true};}
   if(expectedRevision!==instructionHash(task))throw Error('任务内容已变化，请按最新卡片重新执行');
   const owned=state.automation.plans.find(p=>['active','paused'].includes(p.status)&&p.nodes.some(n=>n.taskId===id&&!n.jobId&&!n.skipped));
-    return startPlan(state,{projectId:task.projectId,ids:[id],requestId,maxConcurrent:task.execution?.parallel===false?1:0,gate:'completed',manualAcceptance:true,...(owned?{pausedPlanId:pausedPlanId??owned.id}:{})});
+  const result=startPlan(state,{projectId:task.projectId,ids:[id],requestId,maxConcurrent:queueLanes?0:task.execution?.parallel===false?1:0,gate:'completed',manualAcceptance:true,projectExecution,queueLanes,serialContextId,...(owned?{pausedPlanId:pausedPlanId??owned.id}:{})});
+  if(targetThreadId)result.plan.targetThreadId=targetThreadId;
+  return result;
+}
+export function moveExecutionTask(state,{projectId,taskId,lane,beforeId}){
+  if(!executionLanes.includes(lane))throw Error('请选择顺序执行或并行处理');
+  const entries=executionEntries(state,projectId),entry=entries.find(({node})=>node.taskId===taskId);
+  const task=state.tasks.find(t=>t.id===taskId&&t.projectId===projectId),node=entry?.node;
+  const job=state.jobs.find(j=>j.id===node?.jobId);
+  if(!task||!entry||entry.plan.status!=='active'||task.archivedAt||task.initialDispatch||node.jobId&&(!job||job.status!=='queued'||job.sentAt||job.receipt||job.turnId||job.correlationToken)||!node.jobId&&task.status!=='todo')throw Error('仅尚未提交的排队任务可以移动');
+  const others=entries.map(row=>row.node).filter(n=>n!==node).sort((a,b)=>a.queueOrder-b.queueOrder);
+  const before=others.findIndex(n=>n.taskId===beforeId&&n.executionLane===lane);
+  if(beforeId&&before<0&&beforeId!==taskId)throw Error('目标卡片已移动，请重新拖放');
+  if(beforeId===taskId)return {taskId,lane};
+  if(job){cancelQueuedJob(state,{id:job.id});delete node.jobId;delete node.threadId;node.requestId=randomUUID();}
+  if(lane!==node.executionLane)delete node.threadId;
+  delete node.recovery;node.status='pending';node.message='等待调度';node.executionLane=lane;
+  others.splice(before<0?others.length:before,0,node);
+  others.forEach((n,index)=>{n.queueOrder=index+1;});
+  return {taskId,lane};
 }
 export function controlPlan(state,input){
   const plan=state.automation.plans.find(p=>p.id===input.id);if(!plan)throw Error('自动计划不存在');
@@ -116,8 +185,16 @@ export function automationSnapshot(state,projectId){
   const recent=new Set(plans.filter(p=>!live.has(p.id)).slice(-30).map(p=>p.id));
   return {plans:plans.filter(p=>live.has(p.id)||recent.has(p.id)).map(({signature,nodes,...p})=>({...p,nodes:nodes.map(({hash,requestId,...n})=>n)})),routes:Object.values(state.automation.routes).filter(r=>projectId===undefined||r.projectId===projectId).map(({baselineIds,initialDispatch,...r})=>({...r,...(initialDispatch?{initialDispatch:{phase:initialDispatch.phase,taskId:initialDispatch.taskId,jobId:initialDispatch.jobId}}:{})}))};
 }
+export const waitingForManualTurn='等待项目内手动发起的聊天当前轮次结束';
+export function manualProjectThreads(state,projectId,threads){
+  const parallel=new Set(state.jobs.filter(job=>job.projectId===projectId&&job.executionLane==='parallel'&&['sending','submitted','running'].includes(job.status)).map(job=>job.threadId));
+  const rotations=[...(projectPool(state,projectId)?.lanes??[]),...(serialPool(state,projectId)?.lanes??[])].map(lane=>lane.rotation).filter(Boolean);
+  return threads.filter(thread=>busy(liveThreadStatus(thread))&&!thread.activityUnknown&&!parallel.has(thread.id)
+    &&!rotations.some(rotation=>thread.id===rotation.threadId||!rotation.threadId&&thread.title===rotation.title));
+}
+
 export class AutoExecutor{
-  constructor({getState,getCatalog,mutate,refresh,read,create,initialDispatch,models,label,reserve,validateAttachments,getDefaultModel,modelView,assertCatalog=()=>{},blocked=()=>false,now=Date.now}){Object.assign(this,{getState,getCatalog,mutate,refresh,read,create,initialDispatch,models,label,reserve,validateAttachments,getDefaultModel,modelView,assertCatalog,blocked,now});this.running=null;}
+  constructor({getState,getCatalog,mutate,refresh,read,create,initialDispatch,projectExecution,listProjectThreads,serialModel,models,label,reserve,validateAttachments,getDefaultModel,modelView,assertCatalog=()=>{},blocked=()=>false,now=Date.now}){Object.assign(this,{getState,getCatalog,mutate,refresh,read,create,initialDispatch,projectExecution,listProjectThreads,serialModel,models,label,reserve,validateAttachments,getDefaultModel,modelView,assertCatalog,blocked,now});this.running=null;}
   hasWork(){return this.getState().automation.plans.some(p=>p.status==='active'||p.status==='paused'&&p.automaticRecovery?.kind==='result-verification');}
   currentPlan(id){return this.getState().automation.plans.find(p=>p.id===id);}
   async bindSection({projectId,sectionId,threadId}){
@@ -296,38 +373,116 @@ export class AutoExecutor{
     }catch(error){await this.mutate(s=>{s.automation.routes[key].status=error.notApplied===true?'failed':'uncertain';s.automation.routes[key].error=error.message+'；请手动指定已有对话，不会自动重建';});throw error;}
   }
   canAllocate(task,plan){return !this.allocationReason(task,plan);}
+  queueAllocationJob(state,task,plan){
+    const executionLane=plan.queueLanes?plan.nodes.find(n=>n.taskId===task.id)?.executionLane:undefined;
+    return sourceAwareJob(state,{projectId:task.projectId,taskId:task.id,path:task.path,executionLane,threadId:!executionLane&&task.execution?.mode==='fixed'?task.execution.threadId:'unresolved-'+task.id,allowParallel:executionLane?executionLane==='parallel':plan.maxConcurrent!==1&&task.execution?.parallel!==false,writePaths:task.execution?.writePaths,resourceKey:task.execution?.resourceKey,
+      isolatedWorktree:executionLane==='parallel'&&executionStrategy(state,task.projectId).parallelWorktree,workUnit:moduleKey(task)});
+  }
   allocationLocalReason(task,plan,ignoreJobId){
     const before=this.getState(),handoff=handoffLockReason(sourceAwareJobs(before,before.tasks),sourceAwareJob(before,task));if(handoff)return handoff;
-    const state=this.getState(),jobs=sourceAwareJobs(state).filter(j=>j.id!==ignoreJobId&&(['sending','submitted','running','uncertain'].includes(j.status)||(j.status==='queued'&&j.autoPlanId&&this.currentPlan(j.autoPlanId)?.status==='active')));
-    if(this.getCatalog().catalogSource!=='panel-managed'&&executionSlotCount(jobs)>=2)return '等待执行空位';
+    const state=this.getState(),jobs=sourceAwareJobs(state).filter(j=>j.id!==ignoreJobId&&(['sending','submitted','running','uncertain'].includes(j.status)||(j.status==='queued'&&!j.executionLane&&j.autoPlanId&&this.currentPlan(j.autoPlanId)?.status==='active')));
+    if(!plan.queueLanes&&this.getCatalog().catalogSource!=='panel-managed'&&executionSlotCount(jobs)>=2)return '等待执行空位';
     if(plan.maxConcurrent===1&&jobs.some(j=>j.autoPlanId===plan.id))return '本批任务按顺序执行，等待上一项结束';
-    const virtual=sourceAwareJob(state,{projectId:task.projectId,taskId:task.id,path:task.path,threadId:task.execution?.mode==='fixed'?task.execution.threadId:'unresolved-'+task.id,allowParallel:plan.maxConcurrent!==1&&task.execution?.parallel!==false,writePaths:task.execution?.writePaths,workUnit:moduleKey(task)});
+    const virtual=this.queueAllocationJob(state,task,plan);
+    if(virtual.executionLane==='parallel'){
+      const limit=executionStrategy(state,task.projectId).parallelLimit;
+      const occupied=parallelSlots(state,task.projectId,ignoreJobId);
+      if(occupied>=limit)return '并行组已满，等待空位（'+occupied+'/'+limit+'）';
+    }
     const conflict=jobs.map(j=>parallelConflict(virtual,j,state.tasks)).find(Boolean);if(conflict)return conflict;
     return '';
   }
   allocationReason(task,plan,ignoreJobId){
     if(this.getCatalog().catalogSource==='local-app-server')return '桌面对话列表暂不可用，自动计划等待桌面恢复';
     const local=this.allocationLocalReason(task,plan,ignoreJobId);if(local)return local;
-    if(this.getCatalog().catalogSource==='panel-managed')return '';
+    if(plan.queueLanes||this.getCatalog().catalogSource==='panel-managed')return '';
     const state=this.getState(),jobs=sourceAwareJobs(state).filter(j=>j.id!==ignoreJobId&&(['sending','submitted','running','uncertain'].includes(j.status)||(j.status==='queued'&&j.autoPlanId&&this.currentPlan(j.autoPlanId)?.status==='active')));
-    const virtual=sourceAwareJob(state,{projectId:task.projectId,taskId:task.id,path:task.path,threadId:task.execution?.mode==='fixed'?task.execution.threadId:'unresolved-'+task.id,allowParallel:plan.maxConcurrent!==1&&task.execution?.parallel!==false,writePaths:task.execution?.writePaths,workUnit:moduleKey(task)});
+    const virtual=this.queueAllocationJob(state,task,plan);
     return (this.getCatalog().activityThreads??this.getCatalog().threads).some(t=>normalize(t.cwd)===normalize(task.path)&&busy(t.status)&&!jobs.some(j=>j.status!=='queued'&&j.threadId===t.id&&parallelCompatible(virtual,j,state.tasks)))?'项目有未纳入调度的活动对话，等待空闲':'';
+  }
+  async resolveSerialCard(task,project,plan,node){
+    const projectId=project.projectId;
+    const rows=this.listProjectThreads?await this.listProjectThreads(project.path):this.getCatalog().threads;
+    const threads=rows.filter(t=>t.hostId==='local'&&t.kind==='codex'&&!t.archived&&normalize(t.cwd)===normalize(project.path));
+    const state=this.getState(),tracked=serialPool(state,projectId)?.lanes[0];
+    const configured=projectPool(state,projectId)?.lanes.find(lane=>normalize(lane.path)===normalize(project.path));
+    const active=manualProjectThreads(state,projectId,threads),byId=new Map(threads.map(thread=>[thread.id,thread]));
+    const work={...task,executionLane:'serial',dependsOn:[],execution:{mode:'match',parallel:false,writePaths:task.execution?.writePaths??[]}};
+    const exact=task.pendingContinuation?.threadId;
+    const freshChat=executionStrategy(state,projectId).compactionLimit===0&&!exact;
+    if(active.length){
+      if(!freshChat&&!node.threadId){
+        const preferred=active.find(thread=>thread.id===(exact||plan.serialContextId||tracked?.threadId))??active[0];
+        if(!exact||exact===preferred.id){
+          await this.projectExecution.trackSerial(project,this.serialModel?.(preferred)??preferred);
+          await this.mutate(draft=>{
+            const live=draft.automation.plans.find(row=>row.id===plan.id)?.nodes.find(row=>row.requestId===node.requestId);
+            if(live?.executionLane==='serial'&&!live.skipped&&!live.jobId&&!live.threadId)live.threadId=preferred.id;
+          });
+        }
+      }
+      return {reason:waitingForManualTurn};
+    }
+    const rotating=tracked?.rotation?tracked:configured?.rotation?configured:null;
+    if(rotating)return this.projectExecution.resolveLane(work,rotating,rotating===tracked?serialPool:serialConfiguredPool,{liveThreads:threads});
+    if(freshChat)return null;
+    const previous=state.jobs.findLast(j=>j.projectId===projectId&&j.executionLane==='serial'&&j.status!=='cancelled'&&byId.has(j.threadId));
+    const parallel=new Set(state.jobs.filter(job=>job.projectId===projectId&&job.executionLane==='parallel').map(job=>job.threadId));
+    const requested=node.threadId??plan.serialContextId;
+    const priorId=requested??previous?.threadId??tracked?.threadId??configured?.threadId??state.bindings?.[projectId];
+    const successor=[tracked,configured].find(lane=>lane?.retired?.includes(priorId))?.threadId;
+    const preferredId=successor??priorId;
+    const thread=byId.get(exact??preferredId)??(!exact&&!requested?(threads.find(row=>!parallel.has(row.id))??threads[0]):undefined);
+    if(!thread)return exact||preferredId?{reason:'等待 Codex 确认原执行聊天'}:null;
+    const {lane,getPool}=await this.projectExecution.trackSerial(project,this.serialModel?.(thread)??thread);
+    const beforeRotation=this.listProjectThreads?async()=>!manualProjectThreads(this.getState(),projectId,await this.listProjectThreads(project.path)).length:undefined;
+    return this.projectExecution.resolveLane(work,lane,getPool,{target:thread,allowRotation:!exact,beforeRotation});
+  }
+  async resolveQueueLane(task,project,plan,node){
+    const lane=node.executionLane,strategy=executionStrategy(this.getState(),project.projectId);
+    if(lane==='serial'){
+      const result=await this.resolveSerialCard(task,project,plan,node);
+      if(result)return result;
+    }
+    if(Object.hasOwn(project,'desktopProjectId')&&!project.desktopProjectId)throw Object.assign(Error('请先在 Codex 打开本机项目目录'),{needsInput:true,recoveryAction:'settings'});
+    const worktree=lane==='parallel'&&strategy.parallelWorktree;
+    if(worktree&&project.isGitRepository!==true)return {reason:'项目当前无法创建 Git 工作树，请检查仓库或调整执行策略'};
+    const key='board-queue:'+node.requestId,startedRevision=node.hash;
+    const assertCurrent=(draft=this.getState())=>{
+      const current=draft.automation.plans.find(p=>p.id===plan.id),n=current?.nodes.find(n=>n.taskId===task.id),t=draft.tasks.find(t=>t.id===task.id);
+      if(current?.status!=='active'||!n||n.skipped||n.jobId||n.requestId!==node.requestId||n.executionLane!==lane||!instructionMatches(t,startedRevision)||t.initialDispatch&&t.initialDispatch.key!==key||lane==='serial'&&serialHead(draft,task.projectId)!==n)throw Object.assign(Error('卡片队列已变化，请按最新位置执行'),{code:'QUEUE_MOVED',notApplied:true});
+      const latest=executionStrategy(draft,project.projectId);
+      if(lane==='serial'&&(latest.compactionLimit===0)!==(strategy.compactionLimit===0)||lane==='parallel'&&latest.parallelWorktree!==worktree)
+        throw Object.assign(Error('执行策略已更新，正在重新安排'),{code:'QUEUE_LIVE_WAIT',notApplied:true});
+    };
+    const title=lane==='parallel'?task.title.slice(0,80):`${project.label} · 顺序执行`;
+    const beforeCreate=lane==='serial'&&this.listProjectThreads?async()=>{
+      const threads=await this.listProjectThreads(project.path);
+      const waiting=manualProjectThreads(this.getState(),project.projectId,threads).length;
+      if(waiting||strategy.compactionLimit!==0&&threads.length)throw Object.assign(Error(waiting?waitingForManualTurn:'已发现本项目聊天，正在重新核对顺序队列'),{code:'QUEUE_LIVE_WAIT',notApplied:true});
+    }:undefined;
+    const thread=await this.initialDispatch({task,project,planId:plan.id,assertCurrent,beforeCreate,route:{key,baseKey:key,projectId:task.projectId,path:task.path,title,...(worktree?{environment:'worktree'}:{})}});
+    return {thread};
   }
   advance(){if(this.running)return this.running;this.running=this.run().finally(()=>{this.running=null;});return this.running;}
   async run(){
     await this.mutate(state=>{for(const p of state.automation.plans){if(!['active','paused'].includes(p.status))continue;for(const n of p.nodes){if(!n.jobId)continue;const job=state.jobs.find(j=>j.id===n.jobId);if(job?.status==='queued'&&!instructionMatches(state.tasks.find(t=>t.id===n.taskId),n.hash)){p.status='paused';p.reason='已排队任务内容变化，请停止未发送任务后重新安排';delete p.automaticRecovery;}n.status=job?.status??'unknown';n.message=job?.message??'记录不可用';
-        if(['failed','interrupted','uncertain','unknown'].includes(n.status)&&!n.acknowledged){
+        if(!p.projectExecution&&['failed','interrupted','uncertain','unknown'].includes(n.status)&&!n.acknowledged){
           if(n.status==='uncertain'&&(p.status==='active'||p.automaticRecovery?.kind==='result-verification')){
             p.automaticRecovery={kind:'result-verification',jobIds:[...new Set([...(p.automaticRecovery?.jobIds??[]),n.jobId])]};p.status='paused';p.reason='正在自动核对原执行结果；核实结束后继续，不会重发';
           }else{p.status='paused';p.reason='任务异常或发送未确认，已暂停；不会自动重试';delete p.automaticRecovery;}
-        }}resumeVerifiedPlan(state,p);if(p.status==='active'&&p.nodes.every(n=>n.skipped||(n.jobId&&!active.has(n.status)))){p.status='completed';p.reason='所选任务执行已结束，结果仍需人工审阅';}}});
+        }}resumeVerifiedPlan(state,p);if(p.status==='active'&&p.nodes.every(n=>n.skipped||(n.jobId&&!active.has(n.status)))){p.status='completed';p.reason=p.queueLanes?'本批执行已结束':'所选任务执行已结束，结果仍需人工审阅';}}});
     if(!this.hasWork()||this.blocked())return;
-    const candidates=this.getState().automation.plans.filter(p=>p.status==='active').flatMap(p=>p.nodes.filter(n=>!n.jobId&&!n.skipped&&(!n.recovery||this.now()>=n.recovery.nextAttemptAt)).map(n=>({planId:p.id,taskId:n.taskId}))).sort((a,b)=>{const tasks=this.getState().tasks,ta=tasks.find(t=>t.id===a.taskId),tb=tasks.find(t=>t.id===b.taskId);return (ta?.priority??2)-(tb?.priority??2)||(ta?.createdAt??'').localeCompare(tb?.createdAt??'');});
+    const state=this.getState(),heads=new Map(),tasks=new Map(state.tasks.map(t=>[t.id,t]));
+    const candidates=state.automation.plans.filter(p=>p.status==='active').flatMap(p=>{
+      if(p.queueLanes&&!heads.has(p.projectId))heads.set(p.projectId,serialHead(state,p.projectId));
+      return p.nodes.filter(n=>!n.jobId&&!n.skipped&&(!n.recovery||this.now()>=n.recovery.nextAttemptAt)&&(!p.queueLanes||(!tasks.get(n.taskId)?.initialDispatch&&(n.executionLane==='parallel'||heads.get(p.projectId)===n)))).map(n=>({planId:p.id,taskId:n.taskId,projectId:p.projectId,queueOrder:n.queueOrder}));
+    }).sort((a,b)=>{if(a.projectId===b.projectId&&a.queueOrder&&b.queueOrder)return a.queueOrder-b.queueOrder;const ta=tasks.get(a.taskId),tb=tasks.get(b.taskId);return (ta?.priority??2)-(tb?.priority??2)||(ta?.createdAt??'').localeCompare(tb?.createdAt??'');});
     if(!candidates.length)return;
     let waiting=0;
     for(const row of candidates){
       const plan=this.currentPlan(row.planId),task=this.getState().tasks.find(t=>t.id===row.taskId);
-      const reason=task&&plan?.status==='active'?this.allocationLocalReason(task,plan):'';
+      const reason=task&&plan?.status==='active'&&!plan.projectExecution?this.allocationLocalReason(task,plan):'';
       if(!reason)continue;
       waiting++;
       await this.mutate(s=>{const p=s.automation.plans.find(p=>p.id===row.planId),n=p?.nodes.find(n=>n.taskId===row.taskId);if(p?.status==='active'&&n&&!n.jobId)n.message=reason;});
@@ -342,37 +497,57 @@ export class AutoExecutor{
     for(const row of candidates){
       if(this.blocked())break;
       let plan=this.currentPlan(row.planId);if(plan?.status!=='active')continue;let task=this.getState().tasks.find(t=>t.id===row.taskId),node=plan.nodes.find(n=>n.taskId===row.taskId);
-      if(node.recovery&&this.now()<node.recovery.nextAttemptAt)continue;
-      const attemptedHash=node.hash;
+      if(node.recovery&&this.now()<node.recovery.nextAttemptAt||plan.queueLanes&&node.executionLane==='serial'&&serialHead(this.getState(),plan.projectId)!==node)continue;
+      const attemptedHash=node.hash,executionLane=node.executionLane;
       try{
         if(!task||task.archivedAt||task.status!=='todo'||!instructionMatches(task,node.hash))throw Error('任务内容或状态已变更，请核对后按最新内容继续');
         if(task.initialDispatch)throw Error('原提交待核对，不会重复创建或发送');
-        if(task.pendingParentId)throw Object.assign(Error('父任务尚未在本机接续'),{needsInput:true,recoveryAction:'edit'});
-        if(task.pendingDependencies?.length)throw Object.assign(Error('前置任务尚未在本机接续'),{needsInput:true,recoveryAction:'edit'});
-        if(plan.manualAcceptance)try{executionFields({dependsOn:task.dependsOn??[]},task,task.projectId,this.getState().tasks);}catch(error){throw Object.assign(error,{needsInput:true,recoveryAction:'edit'});}
-        if((task.dependsOn??[]).some(id=>!dependencySatisfied(this.getState().tasks.find(t=>t.id===id),this.getState().jobs,plan.gate))){await this.mutate(s=>{s.automation.plans.find(p=>p.id===plan.id).nodes.find(n=>n.taskId===task.id).message=plan.gate==='reviewed'?'等待前置任务审阅通过':'等待前置任务本轮正常结束';});continue;}
-        const allocationReason=this.allocationReason(task,plan);if(allocationReason){await this.mutate(s=>{s.automation.plans.find(p=>p.id===plan.id).nodes.find(n=>n.taskId===task.id).message=allocationReason;});continue;}
+        if(!plan.queueLanes&&task.pendingParentId)throw Object.assign(Error('父任务尚未在本机接续'),{needsInput:true,recoveryAction:'edit'});
+        if(!plan.queueLanes&&task.pendingDependencies?.length)throw Object.assign(Error('前置任务尚未在本机接续'),{needsInput:true,recoveryAction:'edit'});
+        if(!plan.queueLanes&&plan.manualAcceptance)try{executionFields({dependsOn:task.dependsOn??[]},task,task.projectId,this.getState().tasks);}catch(error){throw Object.assign(error,{needsInput:true,recoveryAction:'edit'});}
+        const prerequisiteId=!plan.queueLanes&&(task.dependsOn??[]).find(id=>!dependencySatisfied(this.getState().tasks.find(t=>t.id===id),this.getState().jobs,plan.gate));
+        if(prerequisiteId){const prerequisite=this.getState().tasks.find(t=>t.id===prerequisiteId);await this.mutate(s=>{s.automation.plans.find(p=>p.id===plan.id).nodes.find(n=>n.taskId===task.id).message='等待前置任务「'+(prerequisite?.title??'任务待核对')+'」'+(plan.gate==='reviewed'||prerequisite?.execution?.requireReview?'审阅通过':'正常结束');});continue;}
+        const allocationReason=(!plan.projectExecution||plan.queueLanes)&&this.allocationReason(task,plan);if(allocationReason){await this.mutate(s=>{s.automation.plans.find(p=>p.id===plan.id).nodes.find(n=>n.taskId===task.id).message=allocationReason;});continue;}
         const project=this.getCatalog().projects.find(p=>p.projectId===task.projectId);if(!project||normalize(project.path)!==normalize(task.path))throw Object.assign(Error('项目目录已变化，请核对本机项目'),{needsInput:true,recoveryAction:'settings'});
-        if(plan.manualAcceptance&&this.getDefaultModel)try{this.currentModel();}catch(error){throw Object.assign(error,{needsInput:true,recoveryAction:'settings'});}
-        const uncertainRoute=Object.values(this.getState().automation.routes).find(r=>r.projectId===task.projectId&&(r.key===moduleKey(task)||r.baseKey===moduleKey(task))&&r.status==='uncertain');if(uncertainRoute)throw Object.assign(Error('原创建结果未确认，请核对已有对话；不会重复创建'),{needsInput:true,recoveryAction:'plan'});
+        if(!plan.projectExecution&&plan.manualAcceptance&&this.getDefaultModel)try{this.currentModel();}catch(error){throw Object.assign(error,{needsInput:true,recoveryAction:'settings'});}
+        if(!plan.projectExecution&&Object.values(this.getState().automation.routes).some(r=>r.projectId===task.projectId&&(r.key===moduleKey(task)||r.baseKey===moduleKey(task))&&r.status==='uncertain'))throw Object.assign(Error('原创建结果未确认，请核对已有对话；不会重复创建'),{needsInput:true,recoveryAction:'plan'});
         this.validateAttachments(task,project);
         const preferred=plan.manualAcceptance&&!task.execution&&!task.sectionId?this.getState().bindings[task.projectId]:undefined;
         // Ordinary bound tasks share the saved project conversation. Do not
         // assign that conversation to the first task's module route.
-        const boundModel=preferred&&this.getDefaultModel?this.currentModel():null;
-        const thread=preferred&&boundModel&&this.compatible(preferred,boundModel)?{...this.view(preferred),...await this.validateThread(preferred,project),desiredModel:boundModel}:await this.resolve(task,project,preferred,plan.id,{planId:plan.id});if(thread?.initialSubmitted)continue;if(!thread){await this.mutate(s=>{s.automation.plans.find(p=>p.id===plan.id).nodes.find(n=>n.taskId===task.id).message='正在准备执行对话或核对实际模型，尚未发送';});continue;}
+        const boundModel=!plan.projectExecution&&preferred&&this.getDefaultModel?this.currentModel():null;
+        let thread,poolResult;
+        if(plan.queueLanes){poolResult=await this.resolveQueueLane(task,project,plan,node);thread=poolResult.thread;}
+        else if(plan.projectExecution){
+          const latest=this.getState(),pool=projectPool(latest,task.projectId);
+          const fixed=task.pendingContinuation?.threadId||plan.targetThreadId||(task.execution?.mode==='fixed'?task.execution.threadId:'');
+          if(pool&&(!fixed||pool.lanes.some(l=>l.threadId===fixed||l.retired?.includes(fixed)))){
+            const routed=plan.targetThreadId&&!task.pendingContinuation?{...task,execution:{...task.execution,mode:'fixed',threadId:fixed}}:task;
+            poolResult=await this.projectExecution.resolve(routed,plan);thread=poolResult.thread;
+          }else{
+            const threadId=fixed||existingExecutionThreadId(latest,task);
+            if(threadId)thread=await this.validateThread(threadId,project);
+            else poolResult={reason:'请指定已有聊天，或在项目设置绑定执行聊天'};
+          }
+        }else{
+          thread=preferred&&boundModel&&this.compatible(preferred,boundModel)?{...this.view(preferred),...await this.validateThread(preferred,project),desiredModel:boundModel}:await this.resolve(task,project,preferred,plan.id,{planId:plan.id});
+        }
+        if(thread?.initialSubmitted)continue;
+        if(!thread){await this.mutate(s=>{if(s.tasks.find(t=>t.id===task.id)?.initialDispatch)return;const n=s.automation.plans.find(p=>p.id===plan.id).nodes.find(n=>n.taskId===task.id);n.status='pending';n.message=poolResult?.reason??'正在准备执行聊天，尚未发送';});continue;}
         plan=this.currentPlan(row.planId);task=this.getState().tasks.find(t=>t.id===row.taskId);node=plan.nodes.find(n=>n.taskId===row.taskId);
-        if(plan.status!=='active'||node.skipped||node.jobId)continue;if(!instructionMatches(task,node.hash))throw Error('分配期间任务已修改，请核对后继续');
+        if(plan.status!=='active'||node.skipped||node.jobId||node.executionLane!==executionLane)continue;if(!instructionMatches(task,node.hash))throw Error('分配期间任务已修改，请核对后继续');
         if(await this.reserve(task)===false)continue;if(await this.refresh({force:false})===false)continue;if(this.currentPlan(plan.id).status!=='active')continue;
         const catalog={...this.getCatalog(),threads:[...this.getCatalog().threads.filter(t=>t.id!==thread.id),thread]};
         await this.mutate(s=>{const p=s.automation.plans.find(p=>p.id===plan.id),n=p.nodes.find(n=>n.taskId===task.id),latest=s.tasks.find(t=>t.id===task.id);if(p.status!=='active'||n.skipped||n.jobId||this.blocked()||maintenanceWaiting(s))return;if(!instructionMatches(latest,n.hash))throw Error('执行前任务已修改');
-          const result=executeTask(s,{id:task.id,threadId:thread.id,requestId:n.requestId},catalog,{routed:true,gate:p.gate,planId:p.id,allowParallel:p.maxConcurrent!==1&&latest.execution?.parallel!==false,workUnit:moduleKey(latest),desiredModel:thread.desiredModel});delete n.recovery;p.reason='';n.jobId=result.job.id;n.status='queued';n.threadId=thread.id;n.message='已分配模块对话，等待发送';
+          if(n.executionLane!==executionLane||executionLane==='serial'&&serialHead(s,p.projectId)!==n)return;
+          if(poolResult?.lane&&!(poolResult.getPool??projectPool)(s,latest.projectId)?.lanes.some(l=>l.id===poolResult.lane.id&&l.threadId===thread.id&&!l.rotation))return;
+          const result=executeTask(s,{id:task.id,threadId:thread.id,requestId:n.requestId},catalog,{routed:true,gate:p.gate,planId:p.id,executionLane,allowParallel:executionLane?executionLane==='parallel':p.maxConcurrent!==1&&latest.execution?.parallel!==false,workUnit:moduleKey(latest),desiredModel:thread.desiredModel,retainThread:p.projectExecution,poolLane:poolResult?.lane,poolCheckpoint:poolResult?.checkpoint});delete n.recovery;p.reason='';n.jobId=result.job.id;n.status='queued';n.threadId=thread.id;n.message='已选定执行聊天，等待发送';
         });
-      }catch(error){await this.mutate(s=>{
+      }catch(error){if(['QUEUE_MOVED','QUEUE_LIVE_WAIT'].includes(error.code))continue;await this.mutate(s=>{
         const p=s.automation.plans.find(p=>p.id===row.planId);if(p.status!=='active')return;
         const n=p.nodes.find(n=>n.taskId===row.taskId),latest=s.tasks.find(t=>t.id===row.taskId);if(n.skipped)return;if(!n.jobId&&latest?.status==='todo'&&!latest.initialDispatch&&n.hash!==attemptedHash&&instructionMatches(latest,n.hash)){n.status='pending';n.message='内容已更新，等待按最新内容执行';return;}if(error.code==='MODEL_REALLOCATION'){n.message=error.message;return;}const attempts=(n.recovery?.attempts??0)+1;
         const safe=error.safeToRetry===true&&!n.jobId&&latest?.status==='todo'&&!latest.syncReserved&&instructionMatches(latest,n.hash);
-        if(p.manualAcceptance&&!n.jobId&&!latest?.initialDispatch&&latest?.status==='todo'){
+        if((p.manualAcceptance||p.projectExecution)&&!n.jobId&&!latest?.initialDispatch&&latest?.status==='todo'){
           const requiresInput=error.needsInput===true||latest.syncReserved&&!latest.syncReservationConfirmed;
           n.recovery={attempts,nextAttemptAt:this.now()+recoveryDelay(attempts),error:error.message,requiresInput,action:error.recoveryAction??(latest.syncReserved&&!latest.syncReservationConfirmed?'claim':requiresInput?'settings':'open')};n.status=requiresInput?'blocked':'recovering';n.message=requiresInput?error.message:'正在自动恢复：'+error.message;p.reason='';return;
         }

@@ -25,7 +25,7 @@ export function priorityControl(task,disabled=false){const value=task.priority??
 function renderFilters(){
   $('taskFilters').innerHTML=`<div class="filter-card-head"><span>筛选条件</span><div class="filter-card-actions"><button type="button" id="manageProperties" aria-label="管理属性" title="管理属性">管理</button><button type="button" id="clearTaskFilters" aria-label="清除筛选" title="清除筛选">清除</button></div></div><div class="filter-grid"><label>排序<select id="taskSort"><option value="priority">高 → 低</option><option value="priority-reverse">低 → 高</option><option value="newest">最新</option><option value="oldest">最早</option></select></label><label>优先级<select id="priorityFilter"><option value="">全部</option>${priorities.map((p,i)=>`<option value="${i}">${p}</option>`).join('')}</select></label>${groups.map(g=>`<label title="${esc(g.name)}">${g.id==='type'?'类型':esc(g.name)}${g.archived?' · 旧':''}<select data-filter-group="${esc(g.id)}" aria-label="筛选${esc(g.name)}"><option value="">全部</option><option value="@none">未设置</option>${g.options.map(o=>`<option value="${esc(o.id)}">${esc(o.name)}${g.archived||o.archived?' · 旧':''}</option>`).join('')}</select></label>`).join('')}</div>`;
 
-  $('taskSort').options[0].textContent='优先级与依赖';
+  $('taskSort').options[0].textContent=state.service?.executionLanesSupported?'按优先级':'优先级与依赖';
   $('taskSort').value=filters.sort;$('priorityFilter').value=filters.priority;
   document.querySelectorAll('[data-filter-group]').forEach(el=>{el.value=filters.attributes[el.dataset.filterGroup]??'';});
 }

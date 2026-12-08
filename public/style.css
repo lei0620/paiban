@@ -186,7 +186,7 @@ pre { font-family: inherit; font-size: 13px; line-height: 1.8; white-space: pre-
 @media(max-width:480px){.app-bar{gap:6px;padding:5px 10px}.app-bar .brand{font-size:0;gap:0}.app-bar .brand-mark{font-size:14px}.app-bar .workspace-device>svg{display:none}.app-bar .connection-wrap{gap:3px}.app-bar #workspaceLabel{max-width:42px}.app-bar .hub-switch a{padding:4px 8px}.project-heading{margin-top:4px}#projectTitle{font-size:19px}.task-card{border-radius:15px}}
 @media(max-width:360px){.app-bar{gap:4px;padding:5px 8px}.app-bar .brand{display:none}.app-bar .hub-switch a{padding:4px 7px}.app-bar #connection{font-size:10px}.app-bar #workspaceLabel{max-width:32px}.app-bar #workspaceToggle{width:26px;height:26px;min-height:26px}#projectTitle{font-size:18px}.project-sync-shortcut{padding:6px 8px}.heading-actions{gap:5px}}
 
-.task-view-actions{display:flex;gap:5px;justify-content:flex-end}.task-view-actions>button{height:30px;min-height:30px;padding:4px 8px;font-size:11px}.task-choice{width:15px;height:15px;min-height:15px;margin:0 4px 0 0;padding:0;accent-color:#0066cc;cursor:pointer}.task-card[data-selected=true]{border-color:#7aaff0;box-shadow:0 0 0 1px #7aaff040}.selection-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:8px 10px;margin:8px 0;background:#edf4ff;border-radius:10px;font-size:11px}.selection-bar[hidden]{display:none}.selection-bar button{height:28px;min-height:28px;padding:4px 8px;font-size:11px}.selection-bar .primary{margin-left:auto}.auto-plan{margin:8px 0;padding:10px;border:1px solid #fff;border-radius:12px;background:#ffffffa0}.auto-plan>summary{font-size:12px;cursor:pointer}.plan-node{padding:7px 0;border-bottom:1px solid #e4e9f2}.plan-node button{display:block;height:auto;padding:0;min-height:24px;border:0;box-shadow:none;background:none;text-align:left;font-size:12px;overflow-wrap:anywhere}.plan-node small{display:block;color:#738097;font-size:10px}.execution-settings{padding:10px;border:1px solid #e0e7f0;border-radius:10px;margin:12px 0}.execution-settings h3{margin:0 0 8px;font-size:13px}.execution-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.execution-grid label{margin:0;min-width:0}.execution-grid input,.execution-grid select,#executionDependencies{width:100%;min-width:0}.execution-settings summary{font-size:12px;cursor:pointer}.execution-settings .check input{width:16px;height:16px;min-height:16px}#fixedThreadLabel[hidden]{display:none}#autoPlanDialog{width:min(660px,calc(100vw - 24px))}.auto-plan-preview{display:grid;grid-template-columns:28px minmax(0,1fr);gap:5px;font-size:12px;padding:8px 0;border-bottom:1px solid #e6ebf2}.auto-plan-preview strong{overflow-wrap:anywhere}.auto-plan-preview small{grid-column:2;color:#738097}.auto-plan .compact-actions{margin-top:8px}#autoPlanPreview{max-height:32vh;overflow:auto}
+.task-view-actions{display:flex;gap:5px;justify-content:flex-end}.task-view-actions>button{height:30px;min-height:30px;padding:4px 8px;font-size:11px}.task-choice{width:15px;height:15px;min-height:15px;margin:0 4px 0 0;padding:0;accent-color:#0066cc;cursor:pointer}.task-card[data-selected=true]{border-color:#7aaff0;box-shadow:0 0 0 1px #7aaff040}.selection-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:8px 10px;margin:8px 0;background:#edf4ff;border-radius:10px;font-size:11px}.selection-bar[hidden]{display:none}.selection-bar button{height:28px;min-height:28px;padding:4px 8px;font-size:11px}.selection-bar .primary{margin-left:auto}.auto-plan{margin:8px 0;padding:10px;border:1px solid #fff;border-radius:12px;background:#ffffffa0}.auto-plan>summary{font-size:12px;cursor:pointer}.plan-node{padding:7px 0;border-bottom:1px solid #e4e9f2}.plan-node button{display:block;height:auto;padding:0;min-height:24px;border:0;box-shadow:none;background:none;text-align:left;font-size:12px;overflow-wrap:anywhere}.plan-node small{display:block;color:#738097;font-size:10px}.execution-settings{padding:10px;border:1px solid #e0e7f0;border-radius:10px;margin:12px 0}.execution-settings h3{margin:0 0 8px;font-size:13px}.execution-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.execution-grid label{margin:0;min-width:0}.execution-grid input,.execution-grid select,#executionDependencies{width:100%;min-width:0}.execution-settings summary{font-size:12px;cursor:pointer}.execution-settings .check input{width:16px;height:16px;min-height:16px}#fixedThreadLabel[hidden]{display:none}.auto-plan .compact-actions{margin-top:8px}
 @media(max-width:360px){.task-view-switch{width:130px}.task-view-actions{gap:3px}.task-view-actions>button{padding:4px 6px}.execution-grid{grid-template-columns:1fr}.selection-bar{padding:7px;gap:4px}}
 
 /* R19: title + view tabs share one row; three matching line-icon actions. */
@@ -1092,7 +1092,7 @@ body.workspace-settings-open main > footer { display:none !important; }
 #editor .execution-control-body {padding-top:var(--content-group)}
 #editor .execution-head {margin:0 0 var(--content-element);gap:var(--content-element)}
 #editor :is(.execution-body,.execution-dependency-body) {display:grid;gap:var(--content-group);margin:0;padding:0}
-.project-references-open :is(.heading-actions,.board-toolbar,#identityReminder,#lineageTools,#compactTaskFilters,#taskFilters,#automationPanel,#executionArchive) {display:none!important}
+.project-references-open :is(.heading-actions,.board-toolbar,#identityReminder,#lineageTools,#compactTaskFilters,#taskFilters,#selectionBar,#executionArchive) {display:none!important}
 #projectReferencesView {max-width:900px;margin:0 auto;padding:4px 0 12px}
 .reference-heading,.reference-file {display:flex;align-items:center;justify-content:space-between;gap:10px}
 .reference-heading h2 {margin:0;font-size:18px}
@@ -1211,3 +1211,53 @@ body.workspace-settings-open main > footer { display:none !important; }
 dialog .version-assistant-actions:not(:has(> :not([hidden]))){display:none}
 dialog .property-options:empty{display:none}
 /* Keep the current-chat choice with its send action at narrow widths. */
+
+#projectFrozenControls>.selection-bar{display:block;margin:0 0 8px;padding:6px 9px;color:var(--ink)}
+#projectFrozenControls>.selection-bar[hidden]{display:none}
+.batch-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.batch-actions strong{flex:1 1 64px;font-size:12px}
+.selection-bar .batch-actions button{min-height:32px;white-space:nowrap}
+.selection-bar .batch-actions #startAutoPlan{margin-left:0}
+.selection-bar :is(.batch-note,#planAdvanced){margin:5px 0 0;font-size:11px;line-height:1.5}
+.selection-bar .batch-note{overflow-wrap:anywhere}
+.selection-bar #planAdvanced summary{cursor:pointer}
+.selection-bar #planAdvanced .execution-grid{margin-top:6px}
+.task-choice{flex:none;width:18px;height:18px;min-height:18px;accent-color:#9b7600}
+#projectView:has(#multiSelect[aria-pressed=true]) #board .task-card[data-status=todo] .card-actions{display:none}
+.execution-lane{margin:0 0 12px;padding:9px;border:1px solid transparent;border-radius:16px;min-width:0;background:#ffffff8f}
+.execution-lane>header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 4px 8px}
+.execution-lane>header h3{margin:0;font-size:13px}
+.execution-lane[data-execution-drop="parallel"]{border:1px dashed #8c979f;background:#ffffff60}
+.execution-lane-title{display:flex;align-items:center;gap:5px;min-width:0}
+.execution-lane>header .execution-lane-icon{width:13px;text-align:center;font-size:15px;line-height:1;color:var(--ink)}
+.execution-lane[data-execution-drop="parallel"] .execution-lane-icon{color:#246c5c}
+.execution-lane>header span,.execution-lane-empty{color:var(--muted);font-size:12px}
+.execution-lane>header .execution-review-status{font-size:11px}
+.execution-lane-empty{margin:0;padding:8px 4px 10px;line-height:1.5}
+.execution-lane .task-card:last-child{margin-bottom:0}
+.execution-lane :is([data-execution-draggable],[data-execution-move]){cursor:grab}
+.execution-lane[data-execution-drag-over],.execution-lane [data-execution-drag-over]{outline:2px solid #9b7600;outline-offset:1px}
+.card-parallel-advice{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 7px;margin:6px 0 0;color:var(--ink);font-size:11px;line-height:1.5;overflow-wrap:anywhere}
+.card-parallel-advice:not([data-review-decision="parallel"]){color:var(--muted)}
+.card-parallel-advice strong{padding:2px 6px;border:1px solid currentColor;border-radius:8px;font-weight:650}
+.execution-strategy-bar{display:flex;align-items:center;gap:5px;margin:0 0 12px;padding:8px 9px;border:1px solid #fff;background:#fff;border-radius:16px;min-width:0}
+.execution-strategy-bar>div{flex:1;min-width:0}
+.execution-strategy-bar strong,.execution-strategy-bar small{display:block;line-height:1.45}
+.execution-strategy-bar strong{font-size:12px}
+.execution-strategy-bar small{font-size:11px;color:var(--muted);margin-top:2px}
+.execution-strategy-bar button{flex:none;min-height:32px;border-radius:999px;padding:0 10px;font-size:12px;white-space:nowrap;background:#f2f2f2}
+.execution-strategy-bar .execution-strategy-refresh{width:32px;padding:0;font-size:17px}
+#executionStrategyDialog{width:min(370px,calc(100vw - 20px));max-height:calc(100dvh - 28px);padding:14px;border-radius:22px;overflow:auto}
+#executionStrategyDialog .dialog-heading{margin:0 0 4px}
+#executionStrategyDialog .dialog-heading h2{font-size:16px;margin:0}
+.execution-strategy-setting{border-top:1px solid var(--line,#dedede);padding:12px 0}
+.execution-strategy-setting-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:5px 8px}
+.execution-strategy-setting h3,.execution-strategy-checkbox{font-size:13px;font-weight:650;margin:0;color:var(--ink)}
+.execution-strategy-setting .hint{margin:6px 0 0;font-size:12px;line-height:1.55}
+.execution-strategy-stepper{display:flex;align-items:center;gap:7px;white-space:nowrap}
+.execution-strategy-stepper button{width:32px;min-height:32px;padding:0;border-radius:999px;background:#f1f1f1;font-size:14px}
+.execution-strategy-stepper output{min-width:37px;text-align:center;font-size:12px;font-weight:650;font-variant-numeric:tabular-nums}
+.execution-strategy-checkbox{display:flex;align-items:center;gap:8px;line-height:1.4}
+.execution-strategy-checkbox input{flex:none;margin:0;width:16px;height:16px;accent-color:#9b7600}
+#executionStrategyDialog .dialog-actions{margin-top:4px}
+#executionStrategyDialog :is(button,input):focus-visible,.execution-strategy-bar button:focus-visible{outline:2px solid #9b7600;outline-offset:2px}

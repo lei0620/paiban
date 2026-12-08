@@ -1,18 +1,44 @@
 import {filterTasks} from './properties.js';
 const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let api,state={tasks:[],threads:[]},projectId='',selecting=false,selected=new Set(),planIds=[],planRequest='',lastKey='';
+let api,state={tasks:[],threads:[]},projectId='',batch=null,lastKey='';
+const selected=new Set();
 const planPending=new Set();let inspectedPlanId='';
 const activePlans=()=>state.automation?.plans.filter(p=>p.projectId===projectId&&['active','paused'].includes(p.status))??[];
 const owned=id=>activePlans().some(p=>p.nodes.some(n=>n.taskId===id&&!n.jobId&&!n.skipped));
-const selectable=t=>t.projectId===projectId&&t.status==='todo'&&!t.archivedAt&&!t.syncReserved&&!['discussion','confirmation'].includes(t.workflowStage)&&!owned(t.id);
-export const isSelected=id=>selected.has(id);
+const selectable=t=>t.projectId===projectId&&t.status==='todo'&&!t.archivedAt&&!t.boardSyncReplica&&!t.initialDispatch&&(!t.syncReserved||t.syncReservationConfirmed)&&(state.service?.executionLanesSupported||!t.pendingParentId&&!t.pendingDependencies?.length)&&!['discussion','confirmation'].includes(t.workflowStage)&&!owned(t.id)&&!(state.jobs??[]).some(j=>j.taskId===t.id&&['queued','sending','submitted','running','uncertain'].includes(j.status));
+const includedDependency=id=>batch?.preview?.added.some(t=>t.id===id)??false;
+export const selectingTasks=()=>!!batch;
+export const isSelected=id=>selected.has(id)||includedDependency(id);
 export const selectedTaskIds=()=>[...selected];
-export const selectionKey=()=>JSON.stringify([selecting,[...selected],state.automation,[...planPending],state.service?.maintenance,state.connectionError]);
-export function selectionControl(task){return selecting&&task.status==='todo'?`<input class="task-choice" type="checkbox" data-select-task="${esc(task.id)}" aria-label="选择任务：${esc(task.title)}" ${selected.has(task.id)?'checked':''} ${selectable(task)?'':'disabled'}>`:'';}
+export const selectionKey=()=>JSON.stringify([!!batch,[...selected],batch?.preview?.added.map(t=>t.id),batch?.submitting,state.automation,[...planPending],state.service?.maintenance,state.connectionError]);
+export function selectionControl(task){
+  if(!batch||task.status!=='todo')return '';
+  const required=includedDependency(task.id);
+  return `<input class="task-choice" type="checkbox" data-select-task="${esc(task.id)}" aria-label="${required?'随批前置任务':'选择任务'}：${esc(task.title)}" ${isSelected(task.id)?'checked':''} ${batch.submitting||required||!selectable(task)?'disabled':''}>`;
+}
+export function toggleBoardTask(id){
+  const task=batch&&state.tasks.find(t=>t.id===id);
+  if(task?.status!=='todo'||taskLane(task)!=='todo')return false;
+  if(!batch.submitting&&!includedDependency(id)&&selectable(task)){
+    if(selected.has(id))selected.delete(id);else selected.add(id);
+    refreshBatchPreview();api.render();
+  }
+  return true;
+}
 const queuedPlan=(task,data)=>(data.automation?.plans??[]).find(p=>p.projectId===task.projectId&&['active','paused'].includes(p.status)&&p.nodes.some(n=>n.taskId===task.id&&!n.jobId&&!n.skipped));
+export function executionLaneCard(task,data=state){
+  const plan=(data.automation?.plans??[]).find(p=>p.queueLanes&&p.projectId===task.projectId&&['active','paused'].includes(p.status)&&p.nodes.some(n=>n.taskId===task.id&&!n.skipped));
+  const node=plan?.nodes.find(n=>n.taskId===task.id),job=data.jobs?.find(j=>j.id===task.currentJobId);
+  const movable=plan?.status==='active'&&!task.initialDispatch&&(node.jobId?job?.status==='queued':task.status==='todo');
+  return {lane:node?.executionLane??job?.executionLane??'serial',order:node?.queueOrder??0,movable};
+}
 // An accepted plan already owns these tasks, even before it creates their jobs.
 // Keep this a display projection: the scheduler still needs persisted todo state.
-export function taskLane(task,data=state){return task.status==='todo'&&queuedPlan(task,data)?'running':task.status;}
+export function taskLane(task,data=state){
+  if(task.status==='todo'&&queuedPlan(task,data)?.queueLanes)return 'running';
+  const job=(data.jobs??[]).find(j=>j.id===task.currentJobId);
+  return task.status==='running'&&!job?.executionLane&&['queued','sending'].includes(job?.status)?'todo':task.status;
+}
 export function editableTask(task,data=state){
   if(!task||task.archivedAt||task.initialDispatch)return false;
   if((data.jobs??[]).some(j=>j.taskId===task.id&&['sending','submitted','running','uncertain'].includes(j.status)))return false;
@@ -28,16 +54,16 @@ export function scheduledTaskState(task,data=state){
   if(!plan)return null;
   const node=plan.nodes.find(n=>n.taskId===task.id),view=planPresentation(plan,data.tasks??[],data.jobs??[]);
   const diagnosticReason=plan.reason||(node.status==='blocked'?node.message:'')||'',reason=visiblePlanReason(diagnosticReason),message=node.message||'已加入执行队列';
-  let label='准备执行',waitReason='正在准备执行对话，尚未发送';
+  let label='排队中',waitReason=plan.queueLanes&&node.executionLane==='serial'?'按看板顺序等待执行':'正在选择执行聊天';
   if(node.recovery?.requiresInput){label='需处理';waitReason=visiblePlanReason(node.message);}
   else if(plan.status==='paused'&&plan.automaticRecovery?.kind==='result-verification'){label='自动核对中';waitReason=reason||'正在核对原执行结果，核实后自动继续';}
   else if(plan.status==='paused'){label='已暂停';waitReason=reason||'安排已暂停，尚未发送';}
   else if(data.service?.maintenance?.status==='waiting'){label='等待更新';waitReason='面板等待安全更新，完成后继续安排';}
-  else if(/前置/.test(message)){label='等待前置';waitReason=message;}
-  else if(/执行空位|顺序执行|活动对话|空闲/.test(message)){label='等待空闲';waitReason=message;}
+  else if(/前置/.test(message)){label='排队中';waitReason=message;}
+  else if(/顺序执行|活动对话|空闲/.test(message)){label='排队中';waitReason=message;}
   else if(node.status==='recovering'){label='自动恢复中';waitReason=message;}
   else if(/新建对话|创建|就绪/.test(message)){label='准备对话';waitReason=message;}
-  else if(/核验|核对|读取/.test(message)||['checking','blocked'].includes(data.service?.catalogHealth?.activities)){label=data.activityScope==='panel'?'检查目标对话':'等待核验';waitReason=data.activityScope==='panel'?visiblePlanReason(message):'正在核对桌面对话状态，核对后继续安排';}
+  else if(/核验|核对|读取/.test(message)||['checking','blocked'].includes(data.service?.catalogHealth?.activities)){label='排队中';waitReason=data.activityScope==='panel'?visiblePlanReason(message):'正在核对桌面对话状态，核对后继续安排';}
   else if(node.message&&node.message!=='等待调度')waitReason=visiblePlanReason(node.message);
   const canManual=plan.status==='paused'&&!plan.automaticRecovery&&data.service?.manualPausedExecutionSupported===true&&task.status==='todo'&&!task.archivedAt&&(!task.syncReserved||task.syncReservationConfirmed)&&!task.initialDispatch&&(!['discussion','confirmation'].includes(task.workflowStage)||data.service?.manualTaskAcceptanceSupported)&&!(data.jobs??[]).some(j=>j.taskId===task.id&&['queued','sending','submitted','running','uncertain'].includes(j.status));
   return {id:plan.id,status:plan.status,label,waitReason,diagnosticReason,remaining:view.remaining,canResume:view.canResume,canManual,message:plan.automaticRecovery?.kind==='result-verification'?waitReason:plan.status==='paused'?'执行已暂停'+(view.canResume?'':' · 需核对')+(reason?'：'+reason:''):message};
@@ -55,7 +81,6 @@ export function scheduledAction(task,{blocked='',pending=false}={},data=state){
   const busy=planPending.has(plan.id),resumeBlocked=state.service?.maintenance?.status==='waiting'?'面板等待安全重启':state.connectionError||(!state.caller?'尚未连接Codex':'');
   return `<button type="button" class="primary" data-plan-action="resume" data-id="${esc(plan.id)}" aria-label="继续本组剩余 ${plan.remaining} 项任务" title="${esc(resumeBlocked||'继续原队列中的 '+plan.remaining+' 项任务，不新增执行安排')}" ${busy||resumeBlocked?'disabled':''}>${busy?'提交中…':'继续 '+plan.remaining+' 项'}</button>`;
 }
-export function taskRouteHint(task){const scheduled=scheduledMessage(task);if(scheduled)return scheduled;if(!task.execution)return '';return (state.defaultModel?.available?'当前默认：'+state.defaultModel.modelLabel+' · ':'')+'模块：'+(task.execution.unit||task.title)+' · '+({match:'自动匹配，未匹配则新建',new:'模块专用对话',fixed:'指定对话'})[task.execution.mode];}
 export const dependencyEditorVisible=()=>true;
 function bindExecutionDependencies(dependencies,candidates){
   const picker=$('executionDependencies'),add=$('addExecutionDependency'),list=$('executionDependencyList');
@@ -85,26 +110,59 @@ function bindExecutionDependencies(dependencies,candidates){
   };
   render();
 }
-export function executionEditor(task,id){
-  const e=task.execution??{mode:'match',unit:'',parallel:true},stored=id?state.tasks.find(t=>t.id===id):null,showDependencies=dependencyEditorVisible(task,stored),project=state.projects?.find(p=>p.projectId===projectId),norm=p=>(p??'').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
-  const threads=state.threads.filter(t=>t.kind==='codex'&&t.hostId==='local'&&norm(t.cwd)===norm(project?.path)),dependencies=task.dependsOn??[];
-  $('taskExecution').innerHTML=`<section class="execution-settings" id="taskExecutionSettings" aria-label="执行安排"><div class="execution-head"><span>执行安排</span><small id="executionSummary"></small></div><div class="execution-body"><select id="executionMode" aria-label="对话方式"><option value="match">自动匹配</option><option value="new">新建模块对话</option><option value="fixed">指定已有对话</option></select><input type="hidden" id="executionUnit" value="${esc(e.unit)}"><label id="fixedThreadLabel" ${e.mode==='fixed'?'':'hidden'}>本项目对话<select id="executionThread"><option value="">请选择…</option>${threads.map(t=>`<option value="${esc(t.id)}" ${e.threadId===t.id?'selected':''}>${esc(t.title)}</option>`).join('')}</select></label><label class="check" title="仅当双方都允许、不同模块与对话且无依赖时并行；否则自动顺序执行"><input id="executionParallel" type="checkbox" ${e.parallel?'checked':''}>允许独立模块并行</label></div></section>${showDependencies?`<details class="execution-settings dependency-settings" id="executionDependenciesBlock" ${dependencies.length?'open':''}><summary><span>前置任务</span><small id="executionDependencyCount"></small></summary><div class="execution-dependency-body"><div class="execution-dependency-picker"><select id="executionDependencies" aria-label="选择前置任务"><option value="">选择前置任务…</option></select><button type="button" id="addExecutionDependency" disabled>添加</button></div><ul id="executionDependencyList" class="execution-dependency-list" hidden></ul></div></details>`:''}`;
-  const unit=$('executionUnit');unit.type='text';unit.maxLength=80;unit.placeholder='默认使用所属版块或任务名称';
-  const unitLabel=document.createElement('label');unitLabel.textContent='任务模块';unit.before(unitLabel);unitLabel.append(unit);
-  const scopeLabel=document.createElement('label');scopeLabel.textContent='允许修改范围（项目相对路径，每行一项）';
-  const scopes=document.createElement('textarea');scopes.id='executionWritePaths';scopes.rows=3;scopes.placeholder='例如：src/search 或 public/search.js';scopes.value=(e.writePaths??[]).join('\n');scopeLabel.append(scopes);$('executionParallel').closest('label').after(scopeLabel);
-  const hint=document.createElement('p');hint.className='hint';hint.textContent='独立模块且修改范围不重叠时自动并行；同模块、同对话、范围重叠或未知时自动等待。共享配置、公共文档、提交与部署也需纳入范围。';scopeLabel.after(hint);
-  const advanced=document.createElement('details');advanced.id='executionAdvanced';advanced.className='execution-controls';
-  const advancedSummary=document.createElement('summary');advancedSummary.textContent='高级执行设置';
-  const advancedBody=document.createElement('div');advancedBody.className='execution-control-body';
-  hint.after(advanced);advanced.append(advancedSummary,advancedBody);
-  advancedBody.append(unitLabel,$('executionParallel').closest('label'),scopeLabel,hint);
-  const updateSummary=()=>{$('executionSummary').textContent=({match:'自动匹配',new:'新建对话',fixed:'指定对话'})[$('executionMode').value]+($('executionParallel').checked?' · 智能并行':' · 顺序执行');};
-  $('executionMode').value=e.mode;$('executionMode').onchange=()=>{$('fixedThreadLabel').hidden=$('executionMode').value!=='fixed';updateSummary();};
-  if(showDependencies)bindExecutionDependencies(dependencies,state.tasks.filter(t=>t.projectId===projectId&&t.id!==id&&!t.archivedAt));
-  $('executionParallel').onchange=updateSummary;updateSummary();
+const norm=p=>(p??'').replaceAll('/','\\').replace(/\\+$/,'').toLowerCase();
+const projectRow=id=>state.projects?.find(p=>p.projectId===id);
+const projectPool=()=>state.workspace?.executionPools?.[projectId];
+const workspaceFor=thread=>state.projects?.find(p=>p.hostId==='local'&&norm(p.path)===norm(thread.cwd));
+function executionTargetLabel(thread){return thread?`${thread.title} · ${thread.cwd}`:'';}
+export function executionEditor(task,id,{currentThreadId}={}){
+  if(state.service?.executionLanesSupported){$('taskExecution').replaceChildren();return;}
+  const e=task.execution??{mode:'match',unit:'',parallel:true};
+  const workspace=projectRow(projectId),pool=projectPool();
+  const threads=state.threads.filter(t=>t.kind==='codex'&&t.hostId==='local'&&(norm(t.cwd)===norm(workspace?.path)||pool?.lanes.some(l=>l.threadId===t.id)));
+  const current=threads.find(t=>t.id===currentThreadId),fixed=e.mode==='fixed';
+  const initialMode=fixed?'fixed':!id&&!task.execution&&!pool?.lanes.length&&current?'current':'match';
+  $('taskExecution').innerHTML=`<section class="execution-settings" aria-label="执行安排"><div class="execution-head"><label for="executionMode">执行聊天</label></div><div class="execution-body"><select id="executionMode"><option value="match">自动安排到项目聊天</option>${current?'<option value="current">当前聊天</option>':''}<option value="fixed">指定已有聊天</option></select><label id="fixedThreadLabel">目标聊天<select id="executionThread"><option value="">请选择聊天</option>${threads.map(t=>`<option value="${esc(t.id)}">${esc(t.title)}</option>`).join('')}${fixed&&!threads.some(t=>t.id===e.threadId)?`<option value="${esc(e.threadId)}">原指定聊天 · 待核对</option>`:''}</select></label><p id="executionSummary" class="hint"></p></div></section>
+  <details class="execution-settings dependency-settings" id="executionDependenciesBlock"><summary><span>依赖与执行设置</span><small id="executionDependencyCount"></small></summary><div class="execution-dependency-body"><div class="execution-dependency-picker"><select id="executionDependencies" aria-label="选择前置任务"><option value="">选择前置任务…</option></select><button type="button" id="addExecutionDependency" disabled>添加</button></div><ul id="executionDependencyList" class="execution-dependency-list" hidden></ul><label class="check"><input id="executionReview" type="checkbox" ${e.requireReview?'checked':''}>审阅通过后才放行后续卡</label><label class="check"><input id="executionIntegrates" type="checkbox" ${e.integrateInputs?'checked':''}>本卡负责集成其他工作区的提交</label><label>需要的前置产物<textarea id="executionInputs" rows="2" placeholder="完整 Git 提交号或 file:相对路径，每行一项">${esc((e.inputRefs??[]).join('\n'))}</textarea></label><label>多个任务共用的资源<input id="executionResource" maxlength="180" value="${esc(e.resourceKey??'')}" placeholder="选填，如同一个 Figma 文件"></label></div></details>`;
+  $('executionMode').value=initialMode;$('executionThread').value=fixed?e.threadId:'';
+  $('taskExecution')._execution={currentThreadId:current?.id,unit:e.unit??'',parallel:e.parallel!==false,writePaths:e.writePaths??[]};
+  const update=()=>{
+    const mode=$('executionMode').value;
+    $('fixedThreadLabel').hidden=mode!=='fixed';$('executionThread').required=mode==='fixed';
+    const bound=state.bindings?.[projectId];
+    const possible=mode==='current'?current:mode==='fixed'?threads.find(t=>t.id===$('executionThread').value):pool?.lanes.length===1?threads.find(t=>t.id===pool.lanes[0].threadId):!pool?.lanes.length?threads.find(t=>t.id===bound):null;
+    $('executionSummary').textContent=executionTargetLabel(possible)||(mode==='match'?(pool?.lanes.length?'派板会在已授权的项目聊天中安排':'可在项目设置绑定长期执行聊天'):'');
+  };
+  $('executionMode').onchange=update;$('executionThread').onchange=update;update();
+  bindExecutionDependencies(task.dependsOn??[],state.tasks.filter(t=>t.projectId===projectId&&t.id!==id&&!t.archivedAt));
 }
-export function executionValues(){return {execution:{mode:$('executionMode').value,unit:$('executionUnit').value.trim(),parallel:$('executionParallel').checked,threadId:$('executionThread').value,writePaths:$('executionWritePaths').value.split(/\r?\n/).map(p=>p.trim()).filter(Boolean)},dependsOn:[...($('executionDependencyList')?.children??[])].map(row=>row.dataset.executionDependency)};}
+export function executionValues(){
+  if(state.service?.executionLanesSupported)return {};
+  const mode=$('executionMode').value,{currentThreadId,...stored}=$('taskExecution')._execution;
+  return {execution:{...stored,mode:mode==='current'?'fixed':mode,threadId:mode==='current'?currentThreadId:$('executionThread').value,requireReview:$('executionReview').checked,resourceKey:$('executionResource').value.trim(),integrateInputs:$('executionIntegrates').checked,inputRefs:$('executionInputs').value.split(/\r?\n/).map(value=>value.trim()).filter(Boolean)},dependsOn:[...$('executionDependencyList').children].map(row=>row.dataset.executionDependency)};
+}
+
+let poolProject='',poolKey='',poolDirty=false;
+function addPoolRow(lane={}){
+  const row=document.createElement('div');row.className='execution-pool-row';
+  const choices=state.threads.filter(t=>t.kind==='codex'&&t.hostId==='local'&&workspaceFor(t));
+  row.innerHTML=`<label>聊天和工作目录<select required><option value="">选择已有聊天…</option>${choices.map(t=>`<option value="${esc(t.id)}" data-workspace="${esc(workspaceFor(t).projectId)}">${esc(executionTargetLabel(t))}</option>`).join('')}${state.projects.filter(p=>p.hostId==='local'&&(!Object.hasOwn(p,'desktopProjectId')||p.desktopProjectId)&&p.path).map(p=>`<option value="new:${esc(p.projectId)}" data-workspace="${esc(p.projectId)}" data-create>建立聊天 · ${esc(p.path)}</option>`).join('')}${lane.threadId&&!choices.some(t=>t.id===lane.threadId)?`<option value="${esc(lane.threadId)}" data-workspace="${esc(lane.workspaceId)}">${esc(lane.path)} · 原聊天</option>`:''}</select></label><button type="button" aria-label="移除执行聊天">移除</button>`;
+  if(lane.workspaceId){row.querySelector('select').value=lane.threadId||'new:'+lane.workspaceId;
+    const status=document.createElement('small');status.className='hint';status.textContent=lane.rotation?'接续回执待核对':lane.count===undefined?'压缩状态待核对':`${lane.sinceEnrollment?'绑定后压缩':'已压缩'} ${lane.count} 次`;row.append(status);
+  }
+  row.querySelector('button').onclick=()=>{row.remove();poolDirty=true;};$('executionPoolRows').append(row);
+}
+function renderPool(){
+  const container=$('projectExecutionPool');container.hidden=!projectId||!state.service?.projectExecutionSupported;
+  if(container.hidden)return;
+  if(poolProject!==projectId){poolProject=projectId;poolKey='';poolDirty=false;$('executionPoolError').textContent='';}
+  const pool=projectPool(),key=JSON.stringify(pool??null);
+  if(poolDirty||poolKey===key)return;
+  poolKey=key;const {elements}= $('executionPoolForm');elements.capacity.value=pool?.capacity??2;elements.compactionLimit.value=pool?.compactionLimit??2;elements.autoContinue.checked=pool?.autoContinue??false;
+  $('executionPoolRows').replaceChildren();
+  for(const lane of pool?.lanes??[])addPoolRow(lane);
+  if(!pool?.lanes?.length){const current=new URLSearchParams(location.search).get('threadId'),match=state.threads.find(t=>t.id===current&&workspaceFor(t)?.projectId===projectId);addPoolRow(match?{threadId:match.id,workspaceId:projectId,path:match.cwd}:{});}
+}
 // Presentation follows actual execution records, not the scheduler's terminal
 // counter: released/failed/cancelled must never look like successful completion.
 export function planPresentation(plan,tasks=[],jobs=[]){
@@ -136,14 +194,18 @@ function planCard(plan,open){
   const labels={waiting:'等待',running:'执行中',review:'待审阅',approved:'已审阅',returned:'已退回',attention:'需核对',notRun:'未执行'};
   const stats=Object.entries(plan.counts).filter(([,count])=>count).map(([key,count])=>`<span class="plan-count plan-${key}">${labels[key]} ${count}</span>`).join('');
   const date=plan.createdAt?new Date(plan.createdAt).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'';
-  return `<details class="auto-plan" data-plan="${esc(plan.id)}" ${open?'open':''}><summary><span class="plan-title">${esc(plan.title)}</span><span class="plan-label">${esc(plan.label)}</span></summary><div class="plan-counts">${stats}</div><p class="hint">${date?esc(date)+' · ':''}${plan.maxConcurrent===1?'依次安排':'智能并行（按模块与修改范围放行）'} · ${plan.gate==='completed'?'依赖正常结束后放行':'依赖审阅通过后放行'}</p>${plan.live&&plan.reason?`<p class="hint">${esc(plan.reason)}</p>`:''}${[...plan.rows].sort((a,b)=>a.priority-b.priority).map(n=>`<div class="plan-node"><button data-auto-open="${esc(n.taskId)}">${esc(n.title)}</button><small class="plan-${n.kind}">${esc(n.label)}</small>${plan.live&&n.message&&n.message!==n.label?`<small>${esc(n.message)}</small>`:''}</div>`).join('')}<div class="compact-actions">${plan.status==='active'?`<button data-plan-action="pause" data-id="${esc(plan.id)}">暂停后续任务</button>`:''}${plan.canResume?`<button data-plan-action="resume" data-id="${esc(plan.id)}">继续剩余任务</button>`:''}${['active','paused'].includes(plan.status)?`<button data-plan-action="stop" data-id="${esc(plan.id)}">${plan.remaining?'退回待处理':'结束本次安排'}</button>`:''}</div>${plan.live?'<p class="hint">暂停或停止只影响后续发送，已提交的对话继续执行；异常不会自动重试。</p>':''}</details>`;
+  return `<details class="auto-plan" data-plan="${esc(plan.id)}" ${open?'open':''}><summary><span class="plan-title">${esc(plan.title)}</span><span class="plan-label">${esc(plan.label)}</span></summary><div class="plan-counts">${stats}</div><p class="hint">${date?esc(date)+' · ':''}${plan.maxConcurrent===1?'依次安排':'按项目并行'} · ${plan.gate==='completed'?'依赖正常结束后放行':'依赖审阅通过后放行'}</p>${plan.live&&plan.reason?`<p class="hint">${esc(plan.reason)}</p>`:''}${[...plan.rows].sort((a,b)=>a.priority-b.priority).map(n=>`<div class="plan-node"><button data-auto-open="${esc(n.taskId)}">${esc(n.title)}</button><small class="plan-${n.kind}">${esc(n.label)}</small>${plan.live&&n.message&&n.message!==n.label?`<small>${esc(n.message)}</small>`:''}</div>`).join('')}<div class="compact-actions">${plan.status==='active'?`<button data-plan-action="pause" data-id="${esc(plan.id)}">暂停后续任务</button>`:''}${plan.canResume?`<button data-plan-action="resume" data-id="${esc(plan.id)}">继续剩余任务</button>`:''}${['active','paused'].includes(plan.status)?`<button data-plan-action="stop" data-id="${esc(plan.id)}">${plan.remaining?'退回待处理':'结束本次安排'}</button>`:''}</div>${plan.live?'<p class="hint">暂停或停止只影响后续发送，已提交的对话继续执行；异常不会自动重试。</p>':''}</details>`;
 }
 export function updateAutomation(next,id){
   if(id!==projectId){inspectedPlanId='';$('planReasonDialog')?.close();}
-  state=next;if(projectId!==id){projectId=id;selected.clear();selecting=false;lastKey='';$('autoPlanDialog').close();$('autoPlans').innerHTML='';$('executionHistory')?.remove();}
-  renderPlanReason();
-  for(const value of selected){const t=state.tasks.find(t=>t.id===value);if(!t||!selectable(t))selected.delete(value);}
-  $('multiSelect').setAttribute('aria-label',selecting?'退出多选':'多选任务');$('multiSelect').setAttribute('title',selecting?'退出多选':'多选任务');$('multiSelect').setAttribute('aria-pressed',String(selecting));$('multiSelect').hidden=$('board').hidden;$('laneNav').closest('.lane-tools').hidden=$('board').hidden;$('selectionBar').hidden=!selecting||$('board').hidden;$('selectedCount').textContent=`已选 ${selected.size} 项`;$('startAutoPlan').disabled=!selected.size||!state.automation;
+  state=next;if(projectId!==id){projectId=id;clearBatch();lastKey='';$('autoPlans').innerHTML='';$('executionHistory')?.remove();}
+  renderPlanReason();renderPool();
+  if(batch&&!batch.submitting){
+    const previousSize=selected.size;
+    for(const value of selected){const t=state.tasks.find(t=>t.id===value);if(!t||!selectable(t))selected.delete(value);}
+    if(previousSize!==selected.size)refreshBatchPreview();
+  }
+  renderBatch();
   const plans=(state.automation?.plans??[]).filter(p=>p.projectId===projectId).map(p=>planPresentation(p,state.tasks,state.jobs??[]));
   const key=JSON.stringify(plans);if(key===lastKey)return;lastKey=key;
   const previousHistory=$('executionHistory');
@@ -167,24 +229,144 @@ function renderPlanReason(){
   const view=planPresentation(plan,state.tasks,state.jobs??[]);
   $('planReasonTitle').textContent=plan.status==='paused'?'暂停原因':'执行安排';
   $('planReasonDialog').querySelector('.dialog-heading button').setAttribute('aria-label',plan.status==='paused'?'关闭暂停原因':'关闭执行安排');
-  if(plan.status!=='paused'){$('planReasonContent').innerHTML=livePlanControls(view,true);return;}
   const pending=(state.automation?.routes??[]).filter(r=>r.initialDispatch?.phase==='uncertain'&&plan.nodes.some(n=>n.taskId===r.initialDispatch.taskId)).map(r=>state.tasks.find(t=>t.id===r.initialDispatch.taskId)??{id:r.initialDispatch.taskId});
   const reasonKey=JSON.stringify([plan,view,pending.map(t=>t.id),planPending.has(plan.id)]),content=$('planReasonContent');if(content.dataset.reasonKey===reasonKey)return;content.dataset.reasonKey=reasonKey;
-  $('planReasonContent').innerHTML=`<p>${esc(plan.reason||'有执行记录需要核对，尚未恢复队列。')}</p>${view.rows.filter(row=>row.kind==='attention').map(row=>`<p><strong>${esc(row.title)}</strong><br><span class="hint">${esc(row.label)}</span></p><button type="button" data-auto-open="${esc(row.taskId)}">查看任务</button>`).join('')}<p class="hint">核对相关任务后可继续原队列，不会重复发送已提交任务。</p>${view.canResume?`<button type="button" class="primary" data-plan-action="resume" data-id="${esc(plan.id)}" ${planPending.has(plan.id)?'disabled':''}>继续 ${view.remaining} 项</button>`:''}`;
+  content.innerHTML=plan.status!=='paused'?livePlanControls(view,true):`<p>${esc(plan.reason||'有执行记录需要核对，尚未恢复队列。')}</p>${view.rows.filter(row=>row.kind==='attention').map(row=>`<p><strong>${esc(row.title)}</strong><br><span class="hint">${esc(row.label)}</span></p><button type="button" data-auto-open="${esc(row.taskId)}">查看任务</button>`).join('')}<p class="hint">核对相关任务后可继续原队列，不会重复发送已提交任务。</p>${view.canResume?`<button type="button" class="primary" data-plan-action="resume" data-id="${esc(plan.id)}" ${planPending.has(plan.id)?'disabled':''}>继续 ${view.remaining} 项</button>`:''}`;
   for(const task of pending){const form=document.createElement('form');form.dataset.confirmInitial=task.id;form.dataset.planId=plan.id;form.innerHTML='<label>核对已创建的原对话<input name="threadId" required placeholder="填入原对话 ID"></label><p class="hint">只关联唯一对应的任务正文，不创建或重发任务。</p><button type="submit">核对并关联</button>';$('planReasonContent').append(form);}
 }
+const selectableRows=()=>filterTasks(state.tasks.filter(t=>!t._reference&&selectable(t)));
+function batchInput(){
+  const queueLanes=state.service?.executionLanesSupported===true;
+  const visible=[...$('board').querySelectorAll('[data-select-task]')].map(input=>input.dataset.selectTask).filter(id=>selected.has(id));
+  const ids=queueLanes?[...new Set([...visible,...selected])]:[...selected];
+  return {projectId,ids,requestId:batch.requestId,maxConcurrent:Number($('planConcurrency').value),gate:$('planGate').value,projectExecution:state.service?.projectExecutionSupported===true,queueLanes};
+}
+
+function clearBatch(){
+  clearTimeout(batch?.timer);batch=null;selected.clear();
+}
+
+function renderBatch(){
+  const button=$('multiSelect'),visible=!$('board').hidden;
+  const label=batch?'退出多选':state.service?.projectExecutionSupported?'批量派发':'多选任务';
+  button.setAttribute('aria-label',label);button.title=label;button.setAttribute('aria-pressed',String(!!batch));
+  button.hidden=!visible;button.disabled=!!batch?.submitting;$('laneNav').closest('.lane-tools').hidden=!visible;
+  $('selectionBar').hidden=!batch||!visible;
+  if(!batch||!visible)return;
+
+  const {preview,submitting,checking,error}=batch,rows=selectableRows(),added=preview?.added??[];
+  const count=`已选 ${selected.size} 张${added.length?'，另含 '+added.length+' 张前置卡':''}`;
+  if($('selectedCount').textContent!==count)$('selectedCount').textContent=count;
+  const selection=$('selectVisible');
+  selection.disabled=submitting||!rows.length;
+  selection.textContent=rows.length&&rows.every(t=>selected.has(t.id))?'取消本页全选':'全选本页';
+  const confirm=$('startAutoPlan'),retry=!!error&&!preview&&!checking;
+  confirm.textContent=submitting?'正在派发…':retry?'重试核对':selected.size?`派发 ${selected.size+added.length} 张`:'派发所选';
+  confirm.disabled=!state.automation||!selected.size||submitting||(!preview&&!retry);
+  const waitingForChat=[...(preview?.selected??[]),...added].filter(t=>t.needsChat).length;
+  const notes=checking?['正在核对前置任务']:[];
+  if(added.length)notes.push(`随批前置：${added.slice(0,2).map(t=>t.title).join('、')}${added.length>2?'等 '+added.length+' 张':''}`);
+  if(waitingForChat)notes.push(`${waitingForChat} 张待设置执行聊天`);
+  const note=$('batchNote');note.hidden=!notes.length;note.title=added.map(t=>t.title).join('、');
+  const message=notes.join(' · ');if(note.textContent!==message)note.textContent=message;
+  const errorText=$('autoPlanError');errorText.hidden=!error;if(errorText.textContent!==(error??''))errorText.textContent=error??'';
+  $('batchChat').hidden=!waitingForChat;
+  $('planAdvanced').hidden=state.service?.executionLanesSupported===true;
+  $('planConcurrency').querySelector('[value="0"]').disabled=!state.service?.intelligentDispatchSupported;
+  for(const id of ['planConcurrency','planGate'])$(id).disabled=!!submitting;
+}
+
+function refreshBatchPreview({preserveRequest=false,error=''}={}){
+  const current=batch;
+  clearTimeout(current.timer);
+  if(!preserveRequest)current.requestId=crypto.randomUUID();
+  const revision=++current.revision,input=batchInput();
+  current.preview=null;current.checking=!!input.ids.length;current.error=error;
+  if(input.queueLanes){current.preview={selected:[],added:[]};current.checking=false;return;}
+  if(!current.checking)return;
+  current.timer=setTimeout(async()=>{
+    try{
+      const preview=input.projectExecution?await api.post('automation/preview',input):{selected:[],added:[]};
+      if(batch===current&&current.revision===revision)current.preview=preview;
+    }catch(failure){if(batch===current&&current.revision===revision)current.error=failure.message;}
+    finally{if(batch===current&&current.revision===revision){current.checking=false;api.render();}}
+  },120);
+}
+
+async function submitBatch(){
+  const current=batch;
+  if(!current||current.submitting||!selected.size)return;
+  if(!current.preview){refreshBatchPreview({preserveRequest:true});api.render();return;}
+  const input=batchInput(),expectedDependencyIds=current.preview.added.map(t=>t.id);
+  current.submitting=true;current.error='';api.render();
+  try{await api.post('automation/start',{...input,includeDependencies:input.projectExecution&&!input.queueLanes,expectedDependencyIds});}
+  catch(error){
+    if(batch===current){current.submitting=false;refreshBatchPreview({preserveRequest:true,error:error.message});api.render();}
+    return;
+  }
+  if(batch===current){clearBatch();if(input.queueLanes)api.selectRunning();api.render();$('multiSelect').focus({preventScroll:true});}
+  await api.load();api.notice(input.queueLanes?'任务已排入顺序执行':'任务已加入执行队列');
+}
+
 export function initAutomation(context){
   document.addEventListener('submit',async event=>{const form=event.target.closest('form[data-confirm-initial]');if(!form)return;event.preventDefault();const button=form.querySelector('button');button.disabled=true;try{await api.post('automation/control',{id:form.dataset.planId,taskId:form.dataset.confirmInitial,threadId:new FormData(form).get('threadId'),action:'confirm-initial',confirmed:true});await api.load();renderPlanReason();}catch(error){api.notice(error.message,true);}finally{button.disabled=false;}});
-  api=context;const tools=document.createElement('div');tools.className='lane-tools';$('laneNav').before(tools);tools.append($('laneNav'));const selectButton=document.createElement('button');selectButton.type='button';selectButton.id='multiSelect';selectButton.className='heading-icon';selectButton.setAttribute('aria-label','多选任务');selectButton.setAttribute('title','多选任务');selectButton.setAttribute('aria-pressed','false');selectButton.setAttribute('aria-controls','board');selectButton.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M17 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h2"/><rect x="7" y="7" width="14" height="14" rx="3.5"/><path d="m11 14 2.2 2.2 3.8-4.4"/></svg>';$('filterToggle').before(selectButton);tools.after($('pendingSources'));
+  api=context;
+  $('addExecutionPoolChat').onclick=()=>{if($('executionPoolRows').children.length<12){addPoolRow();poolDirty=true;}};
+  $('executionPoolForm').oninput=()=>{poolDirty=true;};
+  $('executionPoolForm').onsubmit=async event=>{
+    event.preventDefault();const form=event.currentTarget,button=event.submitter,owner=projectId;
+    const lanes=[...$('executionPoolRows').querySelectorAll('select')].map(select=>({threadId:select.selectedOptions[0]?.hasAttribute('data-create')?'':select.value,workspaceId:select.selectedOptions[0]?.dataset.workspace}));
+    const {elements}=form;button.disabled=true;$('executionPoolError').textContent='';
+    try{await api.post('automation/execution-pool',{projectId:owner,capacity:Number(elements.capacity.value),compactionLimit:Number(elements.compactionLimit.value),autoContinue:elements.autoContinue.checked,lanes,confirmed:true});poolDirty=false;poolKey='';await api.load();api.notice('项目执行聊天已保存');}
+    catch(error){if(projectId===owner)$('executionPoolError').textContent=error.message;}
+    finally{button.disabled=false;}
+  };
+  const tools=document.createElement('div');tools.className='lane-tools';$('laneNav').before(tools);tools.append($('laneNav'));const selectButton=document.createElement('button');selectButton.type='button';selectButton.id='multiSelect';selectButton.className='heading-icon';selectButton.setAttribute('aria-label','多选任务');selectButton.setAttribute('title','多选任务');selectButton.setAttribute('aria-pressed','false');selectButton.setAttribute('aria-controls','board');selectButton.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M17 7V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h2"/><rect x="7" y="7" width="14" height="14" rx="3.5"/><path d="m11 14 2.2 2.2 3.8-4.4"/></svg>';$('filterToggle').before(selectButton);tools.after($('pendingSources'));
   const reasonDialog=document.createElement('dialog');reasonDialog.id='planReasonDialog';reasonDialog.setAttribute('aria-labelledby','planReasonTitle');reasonDialog.innerHTML='<div class="dialog-heading"><h2 id="planReasonTitle">暂停原因</h2><button type="button" aria-label="关闭暂停原因">×</button></div><div id="planReasonContent"></div>';reasonDialog.querySelector('button').onclick=()=>reasonDialog.close();reasonDialog.onclose=()=>{inspectedPlanId='';};document.body.append(reasonDialog);
-  const panel=document.createElement('div');panel.id='automationPanel';panel.innerHTML='<div id="selectionBar" class="selection-bar" hidden><span id="selectedCount">已选 0 项</span><button id="selectVisible">全选当前筛选</button><button id="startAutoPlan" class="primary">安排所选任务</button></div><section id="autoPlans" aria-label="执行队列与记录" hidden></section>';$('board').before(panel);
-  $('executionArchive').prepend($('autoPlans'));
-  const dialog=document.createElement('dialog');dialog.id='autoPlanDialog';dialog.setAttribute('aria-labelledby','autoPlanTitle');dialog.innerHTML='<div class="dialog-heading"><h2 id="autoPlanTitle">批量执行</h2><button type="button" data-close="autoPlanDialog" aria-label="关闭批量执行设置">×</button></div><p id="autoPlanPolicy" class="hint"></p><div id="autoPlanPreview"></div><form id="autoPlanForm"><details id="planAdvanced"><summary>依赖与并行设置</summary><div class="execution-grid"><label>执行节奏<select id="planConcurrency"><option value="1">依次执行</option><option value="0">智能并行（按模块与修改范围放行）</option></select></label><label>前置任务何时算完成<select id="planGate"><option value="reviewed">我审阅通过后</option><option value="completed">本轮正常结束后（不等审阅）</option></select></label></div><p class="hint">按优先级执行所选任务；未匹配到对话的模块会新建专用对话。异常或发送未确认时暂停，结果始终保留人工审阅。只有明确允许并行、修改范围不重叠且无依赖的独立模块会同时执行；范围未知或重叠时自动排队。</p></details><p id="autoPlanError" class="error" role="alert"></p><button class="primary" type="submit">确认并开始</button></form>';document.body.append(dialog);
-  $('multiSelect').onclick=()=>{selecting=!selecting;if(selecting)api.selectTodo();else selected.clear();api.render();};
-  $('selectVisible').onclick=()=>{const rows=filterTasks(state.tasks.filter(t=>!t._reference&&selectable(t)));if(rows.length&&rows.every(t=>selected.has(t.id)))rows.forEach(t=>selected.delete(t.id));else rows.forEach(t=>selected.add(t.id));api.render();};
-  document.addEventListener('change',e=>{const checkbox=e.target.closest('[data-select-task]');if(checkbox){if(checkbox.checked)selected.add(checkbox.dataset.selectTask);else selected.delete(checkbox.dataset.selectTask);api.render();}});
-  const updatePolicy=()=>{$('autoPlanPolicy').textContent=`本次仅执行所选的 ${planIds.length} 项任务，不会自动加入新待办。${$('planConcurrency').value==='1'?'依次安排':'独立模块智能并行，无数量上限'}；${$('planGate').value==='reviewed'?'有依赖时等你审阅通过':'有依赖时等待本轮正常结束'}。`;};$('planConcurrency').onchange=$('planGate').onchange=updatePolicy;
-  $('startAutoPlan').onclick=()=>{planIds=[...selected];planRequest=crypto.randomUUID();const parallel=state.service?.intelligentDispatchSupported;$('planConcurrency').querySelector('[value="0"]').disabled=!parallel;$('planConcurrency').value=parallel?'0':'1';$('planGate').value='completed';$('planAdvanced').open=false;updatePolicy();$('autoPlanPreview').innerHTML=planIds.map(id=>state.tasks.find(t=>t.id===id)).sort((a,b)=>(a.priority??2)-(b.priority??2)).map(t=>`<p class="auto-plan-preview"><span>P${t.priority??2}</span><strong>${esc(t.title)}</strong><small>${esc(taskRouteHint(t)||('模块：'+t.title+' · 自动匹配，未匹配则新建'))}</small></p>`).join('');$('autoPlanError').textContent='';dialog.showModal();};
-  $('autoPlanForm').onsubmit=async e=>{e.preventDefault();const b=e.submitter;if(b.disabled)return;b.disabled=true;try{await api.post('automation/start',{projectId,ids:planIds,requestId:planRequest,maxConcurrent:Number($('planConcurrency').value),gate:$('planGate').value});selected.clear();selecting=false;dialog.close();await api.load();api.notice('已开始安排所选任务；新建待办不会自动加入。');}catch(error){$('autoPlanError').textContent=error.message;}finally{b.disabled=false;}};
+  const bar=document.createElement('section');
+  bar.id='selectionBar';bar.className='selection-bar';bar.hidden=true;bar.setAttribute('aria-label','批量派发');
+  bar.innerHTML=`<div class="batch-actions">
+    <strong id="selectedCount" role="status">已选 0 张</strong>
+    <button type="button" id="selectVisible" title="选择当前看板中已加载且符合筛选的待办">全选本页</button>
+    <button type="button" id="startAutoPlan" class="primary" disabled>派发所选</button>
+  </div>
+  <p id="batchNote" class="batch-note" role="status" hidden></p>
+  <p id="autoPlanError" class="batch-note error" role="alert" hidden></p>
+  <button type="button" id="batchChat" hidden>设置项目执行聊天</button>
+  <details id="planAdvanced"><summary>依赖与并行设置</summary>
+    <div class="execution-grid">
+      <label>执行节奏<select id="planConcurrency"><option value="1">依次执行</option><option value="0">按项目并行</option></select></label>
+      <label>前置任务何时算完成<select id="planGate"><option value="completed">本轮正常结束后</option><option value="reviewed">我审阅通过后</option></select></label>
+    </div>
+  </details>`;
+  $('board').before(bar);
+  const plans=document.createElement('section');plans.id='autoPlans';plans.hidden=true;plans.setAttribute('aria-label','执行队列与记录');
+  $('executionArchive').prepend(plans);
+  $('multiSelect').onclick=()=>{
+    if(batch){clearBatch();api.render();return;}
+    batch={projectId,requestId:crypto.randomUUID(),revision:0,preview:null};
+    $('planConcurrency').value=state.service?.intelligentDispatchSupported?'0':'1';
+    $('planGate').value='completed';$('planAdvanced').open=false;
+    api.selectTodo();api.render();
+  };
+  $('selectVisible').onclick=()=>{
+    const rows=selectableRows(),all=rows.every(t=>selected.has(t.id));
+    for(const t of rows){if(all)selected.delete(t.id);else selected.add(t.id);}
+    refreshBatchPreview();api.render();
+  };
+  $('board').addEventListener('change',event=>{
+    const input=event.target.closest('[data-select-task]');
+    if(!input||input.disabled||!batch)return;
+    if(input.checked)selected.add(input.dataset.selectTask);else selected.delete(input.dataset.selectTask);
+    refreshBatchPreview();api.render();
+  });
+  $('planConcurrency').onchange=$('planGate').onchange=()=>{refreshBatchPreview();api.render();};
+  $('batchChat').onclick=()=>{
+    if(!$('workspaceConfig').open)$('workspaceToggle').click();
+    document.querySelector('[data-settings-target="project"]').click();
+    const settings=$('projectExecutionPool');settings.open=true;
+    settings.scrollIntoView({block:'start'});settings.querySelector('summary').focus({preventScroll:true});
+  };
+  $('startAutoPlan').onclick=submitBatch;
   document.addEventListener('click',async e=>{const inspect=e.target.closest('[data-inspect-plan]');if(inspect){inspectedPlanId=inspect.dataset.inspectPlan;renderPlanReason();reasonDialog.showModal();}const open=e.target.closest('[data-auto-open]');if(open)api.showDetail(open.dataset.autoOpen);const button=e.target.closest('[data-plan-action]');if(button&&!button.disabled){const id=button.dataset.id;if(planPending.has(id))return;planPending.add(id);button.disabled=true;api.render();try{await api.post('automation/control',{id,action:button.dataset.planAction});await api.load();}catch(error){api.notice(error.message,true);}finally{planPending.delete(id);button.disabled=false;api.render();}}});
 }

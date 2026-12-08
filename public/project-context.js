@@ -1,5 +1,5 @@
 const panelActions=new Set(['refresh','workspace/setup','service/check-update','service/stage-update','service/apply-update','service/windows-startup']);
-const boardActions=new Set(['tasks/create','tasks/update','tasks/suggest','tasks/priority','task-groups/change','sections/save','attachments/upload','references/change','properties/change']);
+const boardActions=new Set(['tasks/create','tasks/update','tasks/suggest','tasks/priority','task-groups/change','sections/save','attachments/upload','references/change','properties/change','automation/preview','automation/start','automation/move-task','automation/execution-pool','automation/execution-strategy']);
 
 export function actionScope(route){
   if(panelActions.has(route))return 'panel';

@@ -27,10 +27,15 @@ export function attachmentPath(root,file){
   if(!/^[a-f0-9-]{36}$/.test(file.id)||path.basename(file.name)!==file.name||/[\\/]/.test(file.name))throw Error('附件路径无效');
   return path.join(root,'data','attachments',file.id,file.name);
 }
-export function readAttachment(root,file){
-  const bytes=fs.readFileSync(attachmentPath(root,file));
+function verifyAttachment(file,bytes){
   if(bytes.length!==file.size||createHash('sha256').update(bytes).digest('hex')!==file.sha256)throw Error('附件缺失或校验失败，请重新添加');
   return bytes;
+}
+export function readAttachment(root,file){
+  return verifyAttachment(file,fs.readFileSync(attachmentPath(root,file)));
+}
+export async function readAttachmentAsync(root,file){
+  return verifyAttachment(file,await fs.promises.readFile(attachmentPath(root,file)));
 }
 export function attachmentPrompt(root,files){
   for(const file of files)readAttachment(root,file);

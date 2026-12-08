@@ -331,7 +331,7 @@ export function renderHub(state,projectId,{projectHref}={}){
   const controllerLabel=controller?.label||w.mappings?.[w.controllerProjectId]?.logicalName||(w.controllerProjectId?'已保存，待连接':'未选择');
   $('deviceSummary').textContent=needsSetup?(connectionReady?'Codex 已连接，核对下面的设置即可开始。':'连接 Codex 后，选择本机总控项目。'):(w.deviceLabel+' · 总控：'+controllerLabel);
   $('settings').hidden=!project||$('workspaceConfig').dataset.settingsActive!=='project';$('projectSettingsName').textContent=project?.label||'当前项目';
-  $('projectSettingsSummary').textContent=(reason?'项目配置待核对':mapping?.automatic?'项目已自动识别':mapping?'项目已关联':'项目待识别')+' · 对话按版块分配';
+  $('projectSettingsSummary').textContent=(reason?'项目配置待核对':mapping?.automatic?'项目已自动识别':mapping?'项目已关联':'项目待识别')+(state.workspace?.executionPools?.[projectId]?.lanes.length?' · 复用项目执行聊天':'');
   $('githubUpgradeSettings').hidden=!!project?.repository||!!mapping?.sourcePath;
   const identity=`电脑：${w.deviceLabel||'未设置'} · 逻辑项目：${mapping?.logicalName||'未绑定'} · 总控：${controllerLabel}`;
   const awaitingCatalog=!state.lastSync||!!state.connectionError;

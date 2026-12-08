@@ -5,6 +5,7 @@ import {initializeAutomation} from './automation.mjs';
 import {initializeSidecars} from './board-sidecar.mjs';
 import {initializeWorkspace} from './workspace.mjs';
 import {initializeSync} from './task-sync.mjs';
+import {awaitsReply} from './public/rounds.js';
 
 // Runtime recovery is shared by both backends. Migration never calls this.
 export function initializePanelState(original,{caller}={}){
@@ -16,6 +17,12 @@ export function initializePanelState(original,{caller}={}){
   state.versionRecords??=[];if(!Array.isArray(state.versionRecords))throw Error('版本记录格式无效，已停止加载以保护数据');
   state.versionIntakes??=[];if(!Array.isArray(state.versionIntakes))throw Error('版本请求格式无效，已停止加载以保护数据');
   initializeSidecars(state);initializeWorkspace(state);initializeSync(state);
-  for(const job of state.jobs)if(job.origin!=='observed'&&['sending','running','submitted'].includes(job.status)){job.status='uncertain';job.error='服务重启，请核对原对话。系统不会自动重发。';}
+  for(const job of state.jobs){
+    if(job.origin!=='observed'&&['sending','running','submitted'].includes(job.status)){job.status='uncertain';job.error='服务重启，请核对原对话。系统不会自动重发。';}
+    const result=job.finalResult??job.result??'';
+    if(job.status==='completed'&&job.awaitingUser&&job.turnId&&awaitsReply(result)&&!awaitsReply(result.replace(/https?:\/\/[^\s)<>]+/g,''))){
+      job.awaitingUser=false;job.message='对话已结束；请查看回复中的验证结论';
+    }
+  }
   return state;
 }
